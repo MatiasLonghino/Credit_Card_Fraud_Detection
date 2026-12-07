@@ -1,2 +1,23 @@
 # Datasets locales y archivos procesados
 /dataset/
+
+# Configuración local
+.env
+.env.*
+!.env.example
+!.env.template
+
+# Entornos virtuales y caché de Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Checkpoints de Jupyter
+.ipynb_checkpoints/
+
+# Seguimiento local de MLflow
+/mlruns/
+/mlartifacts/
+/mlflow.db
+/mlflow.db-*
