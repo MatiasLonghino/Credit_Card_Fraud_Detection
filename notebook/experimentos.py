@@ -449,37 +449,31 @@ def presentar_comparacion(resultados, ampliar=False):
     return tabla
 
 
-def figura_confusiones_oof(tabla, separadas=False, por_fila=2):
-    columnas = min(por_fila, len(tabla)) * 2 if separadas else min(4, len(tabla))
-    paneles = []
-    for _, r in tabla.iterrows():
-        matriz = np.array([[r["oof_tn"], r["oof_fp"]], [r["oof_fn"], r["oof_tp"]]], dtype=int)
-        proporciones = matriz / matriz.sum(axis=1, keepdims=True)
-        np.testing.assert_allclose(proporciones.sum(axis=1), [1, 1])
-        modos = ("Recuentos", "% por clase real") if separadas else ("",)
-        paneles.extend((r["algoritmo"], matriz, proporciones, modo) for modo in modos)
-    filas = (len(paneles) + columnas - 1) // columnas
+def figura_confusiones_oof(tabla, por_fila=4):
+    columnas = min(por_fila, len(tabla))
+    filas = (len(tabla) + columnas - 1) // columnas
     fig, ejes = plt.subplots(filas, columnas, figsize=(3.5 * columnas, 3.25 * filas),
                              squeeze=False, layout="constrained")
-    etiquetas = ["Legítima", "Fraudulenta"] if separadas else ["Legítima", "Fraude"]
-    for ax, (algoritmo, matriz, proporciones, modo) in zip(ejes.flat, paneles):
-        grafico = ConfusionMatrixDisplay(proporciones, display_labels=etiquetas)
+    for ax, r in zip(ejes.flat, tabla.itertuples(index=False)):
+        matriz = np.array([[r.oof_tn, r.oof_fp], [r.oof_fn, r.oof_tp]], dtype=int)
+        proporciones = matriz / matriz.sum(axis=1, keepdims=True)
+        np.testing.assert_allclose(proporciones.sum(axis=1), [1, 1])
+        grafico = ConfusionMatrixDisplay(proporciones, display_labels=["Legítima", "Fraude"])
         grafico.plot(ax=ax, cmap="Blues", colorbar=False, im_kw={"vmin": 0, "vmax": 1})
         for i, j in np.ndindex(matriz.shape):
             cantidad, porcentaje = f"{matriz[i, j]:,}", f"{proporciones[i, j]:.2%}"
-            texto = {"Recuentos": cantidad, "% por clase real": porcentaje}
-            grafico.text_[i, j].set_text(texto.get(modo, f"{cantidad}\n{porcentaje}"))
-        ax.set(title=f"{algoritmo}\n{modo}" if modo else algoritmo, xlabel="Predicción", ylabel="Clase real")
-    for ax in list(ejes.flat)[len(paneles):]:
+            grafico.text_[i, j].set_text(f"{cantidad}\n{porcentaje}")
+        ax.set(title=r.algoritmo, xlabel="Predicción", ylabel="Clase real")
+    for ax in list(ejes.flat)[len(tabla):]:
         ax.set_visible(False)
     fig.suptitle("Matrices de confusión OOF · recuentos y porcentajes por clase real")
     return fig
 
 
-def mostrar_confusiones_oof(tabla, separadas=False, por_fila=2):
+def mostrar_confusiones_oof(tabla, por_fila=4):
     from IPython.display import display
 
-    fig = figura_confusiones_oof(tabla, separadas, por_fila)
+    fig = figura_confusiones_oof(tabla, por_fila=por_fila)
     display(fig)
     plt.close(fig)
 

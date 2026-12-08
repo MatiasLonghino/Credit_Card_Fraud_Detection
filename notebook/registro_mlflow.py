@@ -232,8 +232,7 @@ def _preparar_registro(carpeta, contexto, efectiva, identidad, modelo, folds, oo
         pd.DataFrame(porcentajes, index=clases, columns=clases).to_csv(
             carpeta / "confusion_oof_porcentual.csv", index_label="clase_real", float_format="%.2f",
         )
-        fig = figura_confusiones_oof(pd.DataFrame([{"algoritmo": efectiva["experiment_id"], **resumen}]),
-                                     separadas=True)
+        fig = figura_confusiones_oof(pd.DataFrame([{"algoritmo": efectiva["experiment_id"], **resumen}]))
         try:
             fig.savefig(carpeta / "confusion_oof_absoluta_y_porcentual.png", dpi=140)
         finally:
