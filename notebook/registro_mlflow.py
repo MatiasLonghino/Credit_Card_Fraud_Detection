@@ -19,10 +19,11 @@ from mlflow.entities import Metric, Param
 from threadpoolctl import threadpool_limits
 
 from experimentos import (
-    configuracion_efectiva, entrenar_modelo, generar_artefactos, json_canonico,
-    huella_indices, probabilidad_positiva, sha_archivo, validar_modelo,
+    configuracion_efectiva, entrenar_modelo, figura_confusiones_oof, generar_artefactos, json_canonico,
+    huella_indices, probabilidad_positiva, sha_archivo, usa_smote_en_pipeline, validar_modelo,
 )
 import remuestreo
+import smote_audit
 
 
 REPOSITORIO = "https://dagshub.com/matiasgastonlonghino/Credit_Card_Fraud_Detection"
@@ -73,7 +74,7 @@ def _huellas(carpeta):
             for path in sorted(carpeta.rglob("*")) if path.is_file() and path.name != "sha256.json"}
 
 
-def _params_mlflow(efectiva, identidad):
+def _params_mlflow(efectiva, identidad, metricas):
     opts, datos = efectiva["opciones"], efectiva["datos"]
     plano = {
         "experiment_identity": identidad, "code_sha256": efectiva["code_sha256"],
@@ -98,6 +99,18 @@ def _params_mlflow(efectiva, identidad):
         plano.update({f"sampler__{k}": v for k, v in efectiva["balanceo"]["params"].items()})
     if "referencia_remuestreo" in efectiva:
         plano["seleccion_por_fold_sha256"] = json_canonico(efectiva["referencia_remuestreo"]["seleccion"])
+    if efectiva["balanceo"]["metodo"] == "smote_rus":
+        etapas = ("smote", "rus")
+        orden = efectiva["balanceo"]["params"]["pasos"]
+        plano.update(balancing_method="smote_rus", sampler_order=[p["metodo"] for p in orden])
+        for nombre, paso in zip(etapas, orden, strict=True):
+            plano.update({f"{nombre}_{k}": v for k, v in paso["params"].items()})
+        for i, nombre in enumerate(etapas, start=1):
+            for campo in ("legitimas_antes", "fraudes_antes", "legitimas_despues", "fraudes_despues",
+                          "fraudes_reales", "fraudes_sinteticos", "eliminadas", "sampling_time"):
+                clave = f"sampling_paso_{i}_{campo}_refit"
+                if clave in metricas:
+                    plano[f"{nombre}_{campo}_refit"] = metricas[clave]
     salida = {}
     for clave, valor in plano.items():
         cadena = valor if isinstance(valor, str) else json_canonico(valor)
@@ -138,14 +151,26 @@ def verificar_experimento(cliente, run_id, efectiva, identidad, contexto, tempor
     if _leer_json(descargado / "configuracion.json") != json.loads(json_canonico(efectiva)):
         raise ValueError(f"La configuración histórica no coincide para {run_id}.")
     registro = _leer_json(descargado / "registro.json")
-    parametros = _params_mlflow(efectiva, identidad)
+    metricas = registro["metricas"]
+    parametros = _params_mlflow(efectiva, identidad, metricas)
     parametros["pipeline_bytes"] = str(sum(p.stat().st_size for p in (descargado / "modelo").rglob("*") if p.is_file()))
     if registro["parametros"] != parametros:
         raise ValueError(f"Los parámetros del artefacto no coinciden para {run_id}.")
-    metricas = registro["metricas"]
     if metricas_esperadas is not None and metricas != metricas_esperadas:
         raise ValueError(f"Las métricas del artefacto no coinciden para {run_id}.")
     _comprobar_registro(run, parametros, metricas)
+    if efectiva.get("confusion_oof_doble"):
+        porcentajes = pd.read_csv(descargado / "confusion_oof_porcentual.csv", index_col=0)
+        clases = ["Legítima", "Fraudulenta"]
+        if porcentajes.index.tolist() != clases or porcentajes.columns.tolist() != clases:
+            raise ValueError(f"Clases incorrectas en la matriz porcentual de {run_id}.")
+        recuentos = np.array([[metricas["oof_tn"], metricas["oof_fp"]],
+                             [metricas["oof_fn"], metricas["oof_tp"]]])
+        if recuentos.sum() != efectiva["datos"]["filas_train"]:
+            raise ValueError(f"La matriz OOF de {run_id} no cubre Train completo.")
+        np.testing.assert_allclose(porcentajes.to_numpy(), 100 * recuentos / recuentos.sum(axis=1, keepdims=True),
+                                   rtol=0, atol=.00501)
+        np.testing.assert_allclose(porcentajes.sum(axis=1), 100, rtol=0, atol=.01)
     modelo = mlflow.sklearn.load_model(str(descargado / "modelo"))
     with threadpool_limits(limits=contexto["opciones"]["hilos"]):
         np.testing.assert_allclose(
@@ -154,17 +179,28 @@ def verificar_experimento(cliente, run_id, efectiva, identidad, contexto, tempor
         )
     hash_refit = None
     if "baseline" in efectiva:
-        hash_refit = huella_indices(contexto["X"].index[modelo.named_steps["balanceo"].sample_indices_])
+        sampler = modelo.named_steps.get("balanceo")
+        if hasattr(sampler, "sample_indices_"):
+            hash_refit = huella_indices(contexto["X"].index[sampler.sample_indices_])
     if "referencia_remuestreo" in efectiva:
         seleccion = pd.read_csv(descargado / "remuestreo.csv", dtype={"fold": str})
         huellas_csv = seleccion.set_index("fold")["seleccion_sha256"].to_dict()
         if huellas_csv != efectiva["referencia_remuestreo"]["seleccion"] or hash_refit != huellas_csv["refit"]:
-            raise ValueError(f"La selección registrada de {run_id} difiere del SET 3.")
+            raise ValueError(f"La selección registrada de {run_id} difiere de la referencia histórica.")
+    auditoria = None
+    if efectiva["balanceo"]["metodo"] == "smote_rus":
+        auditoria = pd.read_csv(descargado / "remuestreo.csv", dtype={"fold": str})
+        hash_refit = _verificar_selecciones_hibridas(auditoria, contexto, efectiva, modelo)
     if tablas is not None:
         tablas["folds"] = pd.read_csv(descargado / "folds.csv")
         if "baseline" in efectiva:
-            tablas["remuestreo"] = pd.read_csv(descargado / "remuestreo.csv", dtype={"fold": str})
-            tablas["comparacion_folds"] = pd.read_csv(descargado / "comparacion_baseline_folds.csv")
+            tablas["remuestreo"] = auditoria if auditoria is not None else pd.read_csv(
+                descargado / "remuestreo.csv", dtype={"fold": str},
+            )
+            comparacion = pd.read_csv(descargado / "comparacion_baseline_folds.csv")
+            if efectiva["balanceo"]["metodo"] == "smote":
+                comparacion = comparacion.rename(columns={"Undersampling": "SMOTE"})
+            tablas["comparacion_folds"] = comparacion
             tablas["seleccion_refit_sha256"] = hash_refit
     return run, metricas
 
@@ -184,6 +220,24 @@ def _preparar_registro(carpeta, contexto, efectiva, identidad, modelo, folds, oo
                        detalle_remuestreo=None):
     opciones, X, y = contexto["opciones"], contexto["X"], contexto["y"]
     generar_artefactos(carpeta, folds, y, oof, opciones["umbral"])
+    if efectiva.get("confusion_oof_doble"):
+        import matplotlib.pyplot as plt
+
+        matriz = np.array([[resumen["oof_tn"], resumen["oof_fp"]],
+                           [resumen["oof_fn"], resumen["oof_tp"]]], dtype=int)
+        if matriz.sum() != len(y):
+            raise ValueError("La matriz OOF debe cubrir todo Train original.")
+        clases = ["Legítima", "Fraudulenta"]
+        porcentajes = matriz * 100 / matriz.sum(axis=1, keepdims=True)
+        pd.DataFrame(porcentajes, index=clases, columns=clases).to_csv(
+            carpeta / "confusion_oof_porcentual.csv", index_label="clase_real", float_format="%.2f",
+        )
+        fig = figura_confusiones_oof(pd.DataFrame([{"algoritmo": efectiva["experiment_id"], **resumen}]),
+                                     separadas=True)
+        try:
+            fig.savefig(carpeta / "confusion_oof_absoluta_y_porcentual.png", dpi=140)
+        finally:
+            plt.close(fig)
     _escribir_json(carpeta / "configuracion.json", efectiva)
     _escribir_json(carpeta / "dataset.json", efectiva["datos"] | contexto["git"])
     _escribir_json(carpeta / "inferencia.json", {
@@ -205,6 +259,8 @@ def _preparar_registro(carpeta, contexto, efectiva, identidad, modelo, folds, oo
             k: efectiva[k] for k in ("baseline", "referencia_remuestreo") if k in efectiva
         })
         codigo_modelo = [remuestreo.__file__]
+        if usa_smote_en_pipeline(efectiva["balanceo"]):
+            codigo_modelo.append(smote_audit.__file__)
     dependencias_modelo = (
         "scikit-learn", "numpy", "scipy", "imbalanced-learn", "sklearn-compat",
         "pandas", "cloudpickle", "mlflow-skinny", "threadpoolctl",
@@ -220,8 +276,8 @@ def _preparar_registro(carpeta, contexto, efectiva, identidad, modelo, folds, oo
     )
     bytes_pipeline = sum(p.stat().st_size for p in destino.rglob("*") if p.is_file())
     progreso(f'{efectiva["experiment_id"]} · pipeline serializado: {bytes_pipeline / 1024**2:.2f} MiB')
-    parametros = _params_mlflow(efectiva, identidad) | {"pipeline_bytes": str(bytes_pipeline)}
     metricas = {k: float(v) for k, v in resumen.items() if np.isfinite(v)}
+    parametros = _params_mlflow(efectiva, identidad, metricas) | {"pipeline_bytes": str(bytes_pipeline)}
     _escribir_json(carpeta / "registro.json", {
         "parametros": parametros, "metricas": metricas,
         "metricas_indefinidas": sorted(set(resumen) - set(metricas)),
@@ -295,39 +351,127 @@ def _referencia_baseline(config, efectiva, baseline, catalogo, contexto, cliente
     codigo = Path(remuestreo.__file__).read_bytes().replace(b"\r\n", b"\n")
     auditoria_nueva = b'        "posiciones_seleccionadas": posiciones.copy(),\n'
     efectiva["sampler_code_sha256"] = hashlib.sha256(codigo.replace(auditoria_nueva, b"")).hexdigest()
+    if usa_smote_en_pipeline(efectiva["balanceo"]):
+        codigo_smote = Path(smote_audit.__file__).read_text(encoding="utf-8")
+        efectiva["smote_code_sha256"] = hashlib.sha256(codigo_smote.encode()).hexdigest()
     return {"run": remoto, "metricas": metricas, "folds": tablas["folds"]}
 
 
-def _detalle_remuestreo(registros, folds, contexto, referencia, resumen, referencia_remuestreo=None):
+def _huellas_hibridas(etiquetas, sinteticos, posiciones):
+    n_originales = len(etiquetas)
+    pos_originales = posiciones[posiciones < n_originales]
+    pos_sinteticas = posiciones[posiciones >= n_originales] - n_originales
+    if not np.array_equal(np.sort(pos_sinteticas), np.arange(sinteticos)):
+        raise ValueError("RUS no conservó la totalidad de los fraudes sintéticos.")
+    y_retenida = etiquetas.iloc[pos_originales]
+    fraudes = int(etiquetas.eq(1).sum())
+    legitimas = int(y_retenida.eq(0).sum())
+    if y_retenida.eq(1).sum() != fraudes:
+        raise ValueError("RUS no conservó la totalidad de los fraudes reales.")
+    return {
+        "seleccion_sha256": huella_indices(posiciones),
+        "originales_retenidas_sha256": huella_indices(y_retenida.index),
+        "sinteticas_retenidas_sha256": huella_indices(pos_sinteticas),
+        "fraudes_reales": fraudes, "fraudes_sinteticos": sinteticos,
+        "legitimas_despues": legitimas, "fraudes_despues": fraudes + sinteticos,
+        "total_despues": legitimas + fraudes + sinteticos,
+    }
+
+
+def _verificar_selecciones_hibridas(auditoria, contexto, efectiva, modelo):
+    pasos = efectiva["balanceo"]["params"]["pasos"]
+    y = contexto["y"]
+    etiquetas = {str(i): y.iloc[train] for i, (train, _) in enumerate(contexto["folds"], start=1)}
+    etiquetas["refit"] = y
+    por_etapa = auditoria.set_index(["fold", "paso_sampler"], verify_integrity=True)
+    if len(por_etapa) != 2 * len(etiquetas):
+        raise ValueError("La auditoría híbrida no contiene las dos etapas por ajuste.")
+    for fold, originales in etiquetas.items():
+        primero, segundo = (por_etapa.loc[(fold, i)] for i in (1, 2))
+        legitimas, fraudes = int(originales.eq(0).sum()), int(originales.eq(1).sum())
+        sinteticos = int(legitimas * pasos[0]["params"]["sampling_strategy"]) - fraudes
+        extendidas = np.r_[originales.to_numpy(), np.ones(sinteticos, dtype=int)]
+        rus = RandomUnderSampler(**pasos[1]["params"])
+        rus.fit_resample(np.arange(len(extendidas)).reshape(-1, 1), extendidas)
+        if fold == "refit":
+            np.testing.assert_array_equal(modelo.named_steps["balanceo_2"].sample_indices_, rus.sample_indices_)
+        if (primero["fraudes_sinteticos"] != sinteticos or primero["fraudes_reales"] != fraudes
+                or primero["legitimas_despues"] != legitimas
+                or primero["train_sha256"] != huella_indices(originales.index)
+                or primero["total_despues"] != segundo["total_antes"]
+                or segundo["train_sha256"] != huella_indices(originales.index)):
+            raise ValueError(f"Las etapas registradas no coinciden en el fold {fold}.")
+        for fila, paso in zip((primero, segundo), pasos, strict=True):
+            if fila["configuracion_sha256"] != hashlib.sha256(json_canonico(paso).encode()).hexdigest():
+                raise ValueError(f"La configuración del sampler no coincide en el fold {fold}.")
+        esperado = _huellas_hibridas(originales, sinteticos, rus.sample_indices_)
+        if any(segundo[k] != v for k, v in esperado.items()):
+            raise ValueError(f"La selección posicional de RUS no coincide en el fold {fold}.")
+    return esperado["seleccion_sha256"]
+
+
+def _detalle_remuestreo(registros, folds, contexto, referencia, resumen, referencia_remuestreo=None, pasos=()):
+    n_pasos = len(pasos) or 1
+    hibrido = [p["metodo"] for p in pasos] == ["smote", "random_undersampling"]
     y = contexto["y"]
     particiones = [(y.index[train], y.iloc[val]) for train, val in contexto["folds"]]
     particiones.append((y.index, None))
-    if len(registros) != len(particiones):
-        raise ValueError("El sampler debe ejecutarse una vez por ajuste y únicamente durante fit.")
+    if len(registros) != len(particiones) * n_pasos:
+        raise ValueError("Cada paso de remuestreo debe ejecutarse solo durante el ajuste.")
     filas = []
     seleccion = {}
-    for numero, (registro, (indices, y_val)) in enumerate(zip(registros, particiones), start=1):
-        if not np.array_equal(registro.pop("indices_train"), indices):
+    for i, registro in enumerate(registros):
+        ajuste, paso = divmod(i, n_pasos)
+        indices, y_val = particiones[ajuste]
+        indices_sampler = registro.pop("indices_train")
+        if paso == 0 and not np.array_equal(indices_sampler, indices):
             raise ValueError("El sampler recibió índices ajenos al entrenamiento esperado.")
         if registro["n_predictoras"] != contexto["X"].shape[1]:
             raise ValueError("El sampler recibió un número distinto de predictoras.")
         if y_val is not None:
-            f = folds.iloc[numero - 1]
+            f = folds.iloc[ajuste]
             val_neg, val_pos = int(y_val.eq(0).sum()), int(y_val.eq(1).sum())
             if (f["val_tn"] + f["val_fp"], f["val_tp"] + f["val_fn"]) != (val_neg, val_pos):
                 raise ValueError("La evaluación cambió la distribución original de validación.")
             registro.update(val_legitimas=val_neg, val_fraudes=val_pos)
-        fold = str(numero) if y_val is not None else "refit"
-        seleccion[fold] = huella_indices(indices[registro.pop("posiciones_seleccionadas")])
+        fold = str(ajuste + 1) if y_val is not None else "refit"
+        posiciones = registro.pop("posiciones_seleccionadas", None)
+        if posiciones is not None and n_pasos == 1:
+            seleccion[fold] = huella_indices(indices[posiciones])
         if referencia_remuestreo is not None:
             if seleccion[fold] != referencia_remuestreo["seleccion"][fold]:
-                raise ValueError(f"La selección del fold {fold} difiere de la referencia del SET 3.")
-            registro.update(seleccion_sha256=seleccion[fold], coincide_set_3=True)
+                raise ValueError(f"La selección del fold {fold} difiere de la referencia histórica.")
+            origen = referencia_remuestreo.get("origen", "set_3")
+            registro.update({"seleccion_sha256": seleccion[fold], f"coincide_{origen}": True})
+        if n_pasos > 1:
+            configuracion = pasos[paso]
+            registro.update(paso_sampler=paso + 1, metodo=configuracion["metodo"],
+                            configuracion_sha256=hashlib.sha256(json_canonico(configuracion).encode()).hexdigest())
+        if hibrido and paso == 1:
+            previo = filas[-1]
+            if (len(indices_sampler) != previo["total_despues"]
+                    or registro["fraudes_antes"] != previo["fraudes_despues"]
+                    or registro["legitimas_antes"] != previo["legitimas_despues"]):
+                raise ValueError("El RUS no recibió la salida del SMOTE anterior.")
+            evidencia = _huellas_hibridas(y.loc[indices], previo["fraudes_sinteticos"], posiciones)
+            if any(registro[k] != evidencia[k] for k in ("legitimas_despues", "fraudes_despues")):
+                raise ValueError("La auditoría posicional no coincide con la salida de RUS.")
+            registro.update(evidencia, total_antes=len(indices_sampler))
+            seleccion[fold] = evidencia["seleccion_sha256"]
         filas.append({"fold": fold, "train_sha256": huella_indices(indices), **registro})
     auditoria = pd.DataFrame(filas)
     columnas = ["legitimas_antes", "fraudes_antes", "legitimas_despues", "fraudes_despues",
                 "eliminadas", "eliminadas_pct", "ratio_minoria_mayoria", "sampling_time"]
-    for columna in columnas:
+    columnas.extend(["fraudes_reales", "fraudes_sinteticos", "total_antes", "total_despues",
+                     "sinteticas_pct", "scaling_time"])
+    for columna in (c for c in columnas if c in auditoria):
+        if n_pasos > 1:
+            for paso, tabla in auditoria.groupby("paso_sampler"):
+                valores = tabla.loc[tabla["fold"].ne("refit"), columna]
+                resumen.update({f"sampling_paso_{paso}_{columna}_mean": valores.mean(),
+                               f"sampling_paso_{paso}_{columna}_std": valores.std(ddof=1),
+                               f"sampling_paso_{paso}_{columna}_refit": tabla.iloc[-1][columna]})
+            continue
         valores = auditoria.iloc[:-1][columna]
         resumen.update({f"sampling_{columna}_mean": valores.mean(), f"sampling_{columna}_std": valores.std(ddof=1),
                        f"sampling_{columna}_refit": auditoria.iloc[-1][columna]})
@@ -339,10 +483,14 @@ def _detalle_remuestreo(registros, folds, contexto, referencia, resumen, referen
         raise ValueError("Los folds registrados no permiten una comparación pareada.")
     original, balanceado = (t.drop(columns=dimensiones).rename_axis("metrica", axis=1).stack()
                             for t in (original, balanceado))
-    comparacion = pd.concat({"Baseline": original, "Undersampling": balanceado}, axis=1).reset_index()
-    comparacion["Delta"] = comparacion["Undersampling"] - comparacion["Baseline"]
+    etiqueta = "Undersampling"
+    if "fraudes_sinteticos" in auditoria:
+        etiqueta = "SMOTE" if n_pasos == 1 else "Remuestreo"
+    comparacion = pd.concat({"Baseline": original, etiqueta: balanceado}, axis=1).reset_index()
+    comparacion["Delta"] = comparacion[etiqueta] - comparacion["Baseline"]
     comparacion["Diferencia absoluta"] = comparacion["Delta"].abs()
-    return {"remuestreo": auditoria, "comparacion_folds": comparacion, "seleccion_refit_sha256": seleccion["refit"]}
+    return {"remuestreo": auditoria, "comparacion_folds": comparacion,
+            "seleccion_refit_sha256": seleccion.get("refit")}
 
 
 def _huella_train(contexto):
@@ -397,7 +545,10 @@ def ejecutar_experimento(config, catalogo, contexto, conexion, raiz, progreso=pr
             if referencia is not None:
                 if _huella_train(contexto) != huella_antes:
                     raise ValueError("El remuestreo modificó la partición original de Train.")
-                detalle = _detalle_remuestreo(registros, folds, contexto, referencia, resumen, referencia_remuestreo)
+                pasos = efectiva["balanceo"]["params"].get("pasos", ())
+                detalle = _detalle_remuestreo(
+                    registros, folds, contexto, referencia, resumen, referencia_remuestreo, pasos,
+                )
             carpeta.mkdir()
             parametros, metricas, huellas = _preparar_registro(
                 carpeta, contexto, efectiva, identidad, modelo, folds, oof, resumen, progreso, detalle
@@ -454,11 +605,16 @@ def ejecutar_set(configuraciones, catalogo, contexto, conexion, raiz, ids=None, 
 
 
 def reconstruir_seleccion_set_3(resultados_set_3, contexto, undersampling):
+    # Conserva la estructura exacta de la referencia ya registrada en el SET 4.
+    return reconstruir_seleccion(resultados_set_3, contexto, undersampling, {"EXP-02", "EXP-04", "EXP-06"})
+
+
+def reconstruir_seleccion(resultados, contexto, undersampling, ids_esperados, origen=None):
     """Reconstruye los folds históricos y confirma el refit con los modelos originales."""
-    if {r["experiment_id"] for r in resultados_set_3} != {"EXP-02", "EXP-04", "EXP-06"}:
-        raise ValueError("La referencia de remuestreo requiere los tres runs del SET 3.")
-    if any(r["configuracion_sampler"] != undersampling["params"] for r in resultados_set_3):
-        raise ValueError("Los runs del SET 3 usaron otra configuración de remuestreo.")
+    if len(resultados) != len(ids_esperados) or {r["experiment_id"] for r in resultados} != ids_esperados:
+        raise ValueError("Faltan runs históricos de referencia del remuestreo.")
+    if any(r["configuracion_sampler"] != undersampling["params"] for r in resultados):
+        raise ValueError("Los runs de referencia usaron otra configuración de remuestreo.")
     y = contexto["y"]
     muestras = {str(i): y.iloc[train] for i, (train, _) in enumerate(contexto["folds"], start=1)}
     muestras["refit"] = y
@@ -468,20 +624,21 @@ def reconstruir_seleccion_set_3(resultados_set_3, contexto, undersampling):
         posiciones = np.arange(len(etiquetas)).reshape(-1, 1)
         _, y_reducido = sampler.fit_resample(posiciones, etiquetas)
         seleccion[fold] = huella_indices(etiquetas.index[sampler.sample_indices_])
-        for resultado in resultados_set_3:
+        for resultado in resultados:
             fila = resultado["remuestreo"].set_index("fold").loc[fold]
             if (fila["train_sha256"] != huella_indices(etiquetas.index)
                     or fila["legitimas_despues"] != y_reducido.eq(0).sum()
                     or fila["fraudes_despues"] != y_reducido.eq(1).sum()
                     or not fila["verificado"]):
-                raise ValueError(f"Los índices o recuentos del fold {fold} no coinciden con SET 3.")
-    if any(r["seleccion_refit_sha256"] != seleccion["refit"] for r in resultados_set_3):
-        raise ValueError("La reconstrucción no coincide con el refit almacenado en SET 3.")
+                raise ValueError(f"Los índices o recuentos del fold {fold} no coinciden con la referencia.")
+    if any(r["seleccion_refit_sha256"] != seleccion["refit"] for r in resultados):
+        raise ValueError("La reconstrucción no coincide con el refit histórico.")
     return {
         "seleccion": seleccion,
         "fuentes": {r["experiment_id"]: r["run_id"]
-                    for r in sorted(resultados_set_3, key=lambda r: r["experiment_id"])},
+                    for r in sorted(resultados, key=lambda r: r["experiment_id"])},
         "metodo": "Reconstrucción determinista por fold y verificación del refit con el modelo histórico",
+        **({"origen": origen} if origen is not None else {}),
     }
 
 

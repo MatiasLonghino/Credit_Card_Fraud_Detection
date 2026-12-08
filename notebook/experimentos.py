@@ -123,6 +123,33 @@ def crear_pipeline(config, catalogo):
     return Pipeline([*pasos, ("modelo", modelo)])
 
 
+_crear_pipeline_original = crear_pipeline
+
+
+def _crear_pipeline_ampliado(config, catalogo):
+    from smote_audit import RobustScalerCronometrado
+
+    balanceo = config.get("balanceo")
+    multiple = isinstance(balanceo, (list, tuple))
+    etapas = list(balanceo) if multiple else ([balanceo] if balanceo is not None else [])
+    if multiple:
+        pipeline = _crear_pipeline_original(config | {"balanceo": None}, catalogo)
+        pasos = [(f"balanceo_{i}", etapa["constructor"](**etapa.get("params", {})))
+                 for i, etapa in enumerate(etapas, start=1)]
+        pipeline.steps[1:1] = pasos
+    else:
+        pipeline = _crear_pipeline_original(config, catalogo)
+    if any(etapa["metodo"] == "smote" for etapa in etapas):
+        prep = pipeline.named_steps["preprocesamiento"]
+        if prep != "passthrough":
+            nombre, escalador, columnas = prep.transformers[0]
+            prep.transformers = [(nombre, RobustScalerCronometrado(**escalador.get_params()), columnas)]
+    return pipeline
+
+
+crear_pipeline = _crear_pipeline_ampliado
+
+
 def sha_archivo(ruta):
     with Path(ruta).open("rb") as archivo:
         return hashlib.file_digest(archivo, "sha256").hexdigest()
@@ -286,6 +313,11 @@ def validar_modelo(config, catalogo, contexto, progreso=print):
     return resultados, predicciones_oof, resumen
 
 
+def usa_smote_en_pipeline(estrategia):
+    pasos = estrategia["params"].get("pasos", [estrategia])
+    return any(paso["metodo"] == "smote" for paso in pasos)
+
+
 def configuracion_efectiva(config, catalogo, contexto):
     pipeline = crear_pipeline(config, catalogo)
     entrada = catalogo[config["algoritmo"]]
@@ -293,13 +325,26 @@ def configuracion_efectiva(config, catalogo, contexto):
     prep = pipeline.named_steps["preprocesamiento"]
     balanceo = pipeline.named_steps.get("balanceo")
     cientificas = (
-        crear_preprocesador, crear_pipeline, preparar_contexto, huella_indices, calcular_metricas,
+        crear_preprocesador, _crear_pipeline_original, preparar_contexto, huella_indices, calcular_metricas,
         probabilidad_positiva, entrenar_modelo, validar_modelo, generar_artefactos,
     )
     hiperparametros = {
         key: "NaN" if isinstance(valor, (float, np.floating)) and np.isnan(valor) else valor
         for key, valor in paso_modelo.get_params(deep=True).items()
     }
+    if isinstance(config.get("balanceo"), (list, tuple)):
+        pasos = [
+            {"metodo": etapa["metodo"], "params": pipeline.named_steps[f"balanceo_{i}"].get_params(deep=False)}
+            for i, etapa in enumerate(config["balanceo"], start=1)
+        ]
+        metodos = [paso["metodo"] for paso in pasos]
+        metodo = "smote_rus" if metodos == ["smote", "random_undersampling"] else "+".join(metodos)
+        estrategia = {"metodo": metodo, "params": {"pasos": pasos}}
+    elif balanceo is not None:
+        estrategia = {"metodo": config["balanceo"]["metodo"], "params": balanceo.get_params(deep=False)}
+    else:
+        estrategia = {"metodo": "none", "params": {}}
+    usa_smote = usa_smote_en_pipeline(estrategia)
     return {
         "set": config["set"], "experiment_id": config["id"], "algorithm": config["algoritmo"],
         "model_family": catalogo[config["algoritmo"]]["familia"],
@@ -311,12 +356,14 @@ def configuracion_efectiva(config, catalogo, contexto):
             "escalador": prep.transformers[0][1].get_params(), "remainder": prep.remainder,
             "n_jobs": prep.n_jobs,
         } if prep != "passthrough" else {"metodo": "none"},
-        "balanceo": {"metodo": config["balanceo"]["metodo"], "params": balanceo.get_params(deep=False)}
-        if balanceo is not None else {"metodo": "none", "params": {}},
+        "balanceo": estrategia,
         "datos": contexto["metadatos"], "opciones": contexto["opciones"],
         "versiones": contexto["versiones"] | {pkg: version(pkg) for pkg in entrada.get("dependencias", ())},
         "code_sha256": hashlib.sha256("\n".join(map(inspect.getsource, cientificas)).encode()).hexdigest(),
         "feature_selection": False, "tuning": False,
+        **({"confusion_oof_doble": True} if config.get("confusion_oof_doble") else {}),
+        **({"codigo_pipeline_balanceado_sha256":
+            hashlib.sha256(inspect.getsource(_crear_pipeline_ampliado).encode()).hexdigest()} if usa_smote else {}),
     }
 
 
@@ -394,6 +441,7 @@ def presentar_comparacion(resultados, ampliar=False):
     if ampliar:
         display(tabla[[
             "experiment_id", "val_average_precision_mean", "val_average_precision_std",
+            "val_balanced_accuracy_mean", "val_balanced_accuracy_std",
             "val_log_loss_mean", "val_log_loss_std", "oof_tp", "oof_tn", "oof_fp", "oof_fn",
         ]].round(4))
     display(fig)
@@ -401,24 +449,37 @@ def presentar_comparacion(resultados, ampliar=False):
     return tabla
 
 
-def mostrar_confusiones_oof(tabla):
-    from IPython.display import display
-
-    columnas = min(4, len(tabla))
-    filas = (len(tabla) + columnas - 1) // columnas
-    fig, ejes = plt.subplots(filas, columnas, figsize=(3.5 * columnas, 3.25 * filas),
-                             squeeze=False, layout="constrained")
-    for ax, (_, r) in zip(ejes.flat, tabla.iterrows()):
+def figura_confusiones_oof(tabla, separadas=False, por_fila=2):
+    columnas = min(por_fila, len(tabla)) * 2 if separadas else min(4, len(tabla))
+    paneles = []
+    for _, r in tabla.iterrows():
         matriz = np.array([[r["oof_tn"], r["oof_fp"]], [r["oof_fn"], r["oof_tp"]]], dtype=int)
         proporciones = matriz / matriz.sum(axis=1, keepdims=True)
-        grafico = ConfusionMatrixDisplay(proporciones, display_labels=["Legítima", "Fraude"])
+        np.testing.assert_allclose(proporciones.sum(axis=1), [1, 1])
+        modos = ("Recuentos", "% por clase real") if separadas else ("",)
+        paneles.extend((r["algoritmo"], matriz, proporciones, modo) for modo in modos)
+    filas = (len(paneles) + columnas - 1) // columnas
+    fig, ejes = plt.subplots(filas, columnas, figsize=(3.5 * columnas, 3.25 * filas),
+                             squeeze=False, layout="constrained")
+    etiquetas = ["Legítima", "Fraudulenta"] if separadas else ["Legítima", "Fraude"]
+    for ax, (algoritmo, matriz, proporciones, modo) in zip(ejes.flat, paneles):
+        grafico = ConfusionMatrixDisplay(proporciones, display_labels=etiquetas)
         grafico.plot(ax=ax, cmap="Blues", colorbar=False, im_kw={"vmin": 0, "vmax": 1})
         for i, j in np.ndindex(matriz.shape):
-            grafico.text_[i, j].set_text(f"{matriz[i, j]:,}\n{proporciones[i, j]:.1%}")
-        ax.set(title=r["algoritmo"], xlabel="Predicción", ylabel="Clase real")
-    for ax in list(ejes.flat)[len(tabla):]:
+            cantidad, porcentaje = f"{matriz[i, j]:,}", f"{proporciones[i, j]:.2%}"
+            texto = {"Recuentos": cantidad, "% por clase real": porcentaje}
+            grafico.text_[i, j].set_text(texto.get(modo, f"{cantidad}\n{porcentaje}"))
+        ax.set(title=f"{algoritmo}\n{modo}" if modo else algoritmo, xlabel="Predicción", ylabel="Clase real")
+    for ax in list(ejes.flat)[len(paneles):]:
         ax.set_visible(False)
     fig.suptitle("Matrices de confusión OOF · recuentos y porcentajes por clase real")
+    return fig
+
+
+def mostrar_confusiones_oof(tabla, separadas=False, por_fila=2):
+    from IPython.display import display
+
+    fig = figura_confusiones_oof(tabla, separadas, por_fila)
     display(fig)
     plt.close(fig)
 
@@ -513,3 +574,131 @@ def consolidar_experimentacion(resultados_set_3, resultados_set_4):
                 "Delta": delta, "Diferencia absoluta": abs(delta), "Preferencia": sentido, "Efecto": efecto,
             })
     return escenarios, impacto, pd.DataFrame(cambios)
+
+
+def comparar_proporciones_rus(parciales, completos):
+    """Reúne las tres variantes de cada algoritmo con su misma referencia histórica."""
+    por_algoritmo = {r["algoritmo"]: r for r in parciales}
+    balanceados = []
+    for completo in completos:
+        parcial = por_algoritmo[completo["algoritmo"]]
+        if (parcial["referencia"]["run_id"] != completo["referencia"]["run_id"]
+                or parcial["configuracion_sampler"]["sampling_strategy"] != .10
+                or completo["configuracion_sampler"]["sampling_strategy"] != 1.0):
+            raise ValueError(f"Configuraciones de remuestreo incompatibles para {completo['algoritmo']}.")
+        balanceados.extend((parcial, completo))
+    _, _, escenarios = comparar_con_baseline(balanceados)
+    if len({r["protocolo_sha256"] for r in escenarios}) != 1:
+        raise ValueError("Las tres configuraciones deben usar el mismo protocolo de evaluación.")
+    proporciones = {r["run_id"]: r["configuracion_sampler"]["sampling_strategy"] for r in balanceados}
+    comparables = {}
+    for escenario in escenarios:
+        id_run = escenario["run_id"]
+        if id_run in proporciones:
+            nombre = escenario["algoritmo"].removesuffix(" · RUS")
+            escenario["algoritmo"] = f"{nombre} · RUS {proporciones[id_run]:.2f}"
+        comparables[id_run] = escenario
+    return list(comparables.values())
+
+
+def comparar_estrategias_smote(parciales, completos, resultados_smote, *,
+                               proporcion=.50, escenarios_smote_previos=()):
+    """Compara SMOTE con Baseline, RUS y las proporciones SMOTE previas."""
+    algoritmos = {r["algoritmo"] for r in resultados_smote}
+    otros = comparar_proporciones_rus(
+        [r for r in parciales if r["algoritmo"] in algoritmos],
+        [r for r in completos if r["algoritmo"] in algoritmos],
+    )
+    _, _, escenarios_smote = comparar_con_baseline(resultados_smote)
+    por_id = {r["run_id"]: r for r in escenarios_smote}
+    columnas = {
+        "PR-AUC": "val_pr_auc_mean", "Precisión": "val_precision_mean",
+        "Recall": "val_recall_mean", "F2": "val_f2_score_mean", "MCC": "val_mcc_mean",
+        "Log Loss": "val_log_loss_mean", "FP OOF": "oof_fp", "FN OOF": "oof_fn",
+        "Gap PR-AUC": "pr_auc_gap", "Ajuste (s)": "training_time_mean",
+        "Predicción (s)": "prediction_time_mean",
+    }
+    if escenarios_smote_previos:
+        columnas.update({"Average Precision": "val_average_precision_mean", "Gap F2": "f2_score_gap"})
+    escenarios, deltas = [], []
+    for r in resultados_smote:
+        nombre = r["algoritmo"]
+        conjunto = [fila for fila in otros if fila["algoritmo"].rsplit(" · ", 1)[0] == nombre]
+        ids = {fila["run_id"] for fila in conjunto}
+        if (len(conjunto) != 3 or r["referencia"]["run_id"] not in ids
+                or r["balanceo"] != "smote" or r["configuracion_sampler"]["sampling_strategy"] != proporcion):
+            raise ValueError(f"Las variantes de {nombre} no son comparables.")
+        if escenarios_smote_previos:
+            previos = [fila for fila in escenarios_smote_previos if fila["algoritmo"] == f"{nombre} · SMOTE 0.50"]
+            if (len(previos) != 1 or previos[0]["balanceo"] != "smote"
+                    or previos[0]["configuracion_sampler"]["sampling_strategy"] != .50):
+                raise ValueError(f"Falta una referencia SMOTE 0.50 verificada para {nombre}.")
+            conjunto.extend(previos)
+        smote = por_id[r["run_id"]] | {"algoritmo": f"{nombre} · SMOTE {proporcion:.2f}"}
+        escenarios.extend([*conjunto, smote])
+        for base in conjunto:
+            deltas.append({
+                "Algoritmo": nombre, "Referencia": base["algoritmo"].rsplit(" · ", 1)[1],
+                "ID referencia": base["experiment_id"], "ID SMOTE": smote["experiment_id"],
+                **{f"Δ {etiqueta}": smote[k] - base[k] for etiqueta, k in columnas.items()},
+            })
+    if len({r["protocolo_sha256"] for r in escenarios}) != 1:
+        raise ValueError("Las estrategias deben compartir el protocolo de evaluación.")
+    return escenarios, pd.DataFrame(deltas)
+
+
+def comparar_hibridos(escenarios_previos, resultados_hibridos):
+    """Reúne las seis variantes y calcula los cambios frente a cada referencia."""
+    _, _, escenarios_hibridos = comparar_con_baseline(resultados_hibridos)
+    por_id = {r["run_id"]: r for r in escenarios_hibridos}
+    columnas = {
+        "PR-AUC": "val_pr_auc_mean", "Average Precision": "val_average_precision_mean",
+        "Precision": "val_precision_mean", "Recall": "val_recall_mean", "F2": "val_f2_score_mean",
+        "MCC": "val_mcc_mean", "Log Loss": "val_log_loss_mean", "FP OOF": "oof_fp", "FN OOF": "oof_fn",
+        "Desvío PR-AUC": "val_pr_auc_std", "Gap PR-AUC": "pr_auc_gap",
+        "Ajuste (s)": "training_time_mean", "Predicción (s)": "prediction_time_mean",
+    }
+    escenarios, cambios = [], []
+    for registro in resultados_hibridos:
+        nombre = registro["algoritmo"]
+        previos = [r for r in escenarios_previos if r["algoritmo"].rsplit(" · ", 1)[0] == nombre]
+        if (len(previos) != 5 or registro["balanceo"] != "smote_rus"
+                or registro["referencia"]["run_id"] not in {r["run_id"] for r in previos}):
+            raise ValueError(f"Las variantes históricas de {nombre} no son comparables.")
+        hibrido = por_id[registro["run_id"]] | {"algoritmo": f"{nombre} · SMOTE 0.05 + RUS 1.00"}
+        escenarios.extend([*previos, hibrido])
+        for previo in previos:
+            cambios.append({
+                "Algoritmo": nombre, "Referencia": previo["algoritmo"].rsplit(" · ", 1)[1],
+                "ID referencia": previo["experiment_id"], "ID híbrido": hibrido["experiment_id"],
+                **{f"Δ {etiqueta}": hibrido[k] - previo[k] for etiqueta, k in columnas.items()},
+            })
+    if len({r["protocolo_sha256"] for r in escenarios}) != 1:
+        raise ValueError("Las seis configuraciones deben compartir el protocolo de evaluación.")
+    return escenarios, pd.DataFrame(cambios)
+
+
+def resumir_estrategias(ranking, tamanio_train, n_folds):
+    """Compara tamaños de ajuste y selecciona candidatos sin dominancia entre estrategias."""
+    tabla = ranking.copy()
+    tabla[["Modelo", "Estrategia"]] = tabla["algoritmo"].str.rsplit(" · ", n=1, expand=True)
+    for sufijo, original in (("mean", tamanio_train * (n_folds - 1) / n_folds), ("refit", tamanio_train)):
+        simple = tabla[f"sampling_legitimas_despues_{sufijo}"] + tabla[f"sampling_fraudes_despues_{sufijo}"]
+        hibrido = tabla[f"sampling_paso_2_total_despues_{sufijo}"]
+        tabla[f"filas_ajuste_{sufijo}"] = hibrido.fillna(simple).fillna(original)
+    kpis = ["val_pr_auc_mean", "val_average_precision_mean", "val_precision_mean", "val_recall_mean",
+            "val_f2_score_mean", "val_mcc_mean", "val_log_loss_mean", "val_pr_auc_std", "pr_auc_gap",
+            "oof_fp", "oof_fn", "filas_ajuste_mean", "filas_ajuste_refit",
+            "training_time_mean", "prediction_time_mean"]
+    por_tecnica = tabla.groupby("Estrategia")[kpis].mean().sort_values("val_pr_auc_mean", ascending=False)
+    mejores_pr = tabla.drop_duplicates("Estrategia")
+    mejores_f2 = tabla.loc[tabla.groupby("Estrategia")["val_f2_score_mean"].idxmax()]
+    mejores = pd.concat([mejores_pr, mejores_f2]).drop_duplicates("experiment_id")
+    columnas = ["val_pr_auc_mean", "val_f2_score_mean", "training_time_mean"]
+    puntos = mejores[columnas].to_numpy() * [1, 1, -1]
+    dominados = ((puntos[:, None] >= puntos[None, :]).all(axis=2)
+                 & (puntos[:, None] > puntos[None, :]).any(axis=2)).any(axis=0)
+    candidatos = mejores.loc[~dominados, ["experiment_id", "algoritmo", *columnas, "pr_auc_gap",
+                                          "val_pr_auc_std", "prediction_time_mean", "filas_ajuste_refit"]]
+    por_algoritmo = tabla[["Modelo", "Estrategia", "experiment_id", *kpis]].set_index(["Modelo", "Estrategia"])
+    return por_algoritmo, por_tecnica, candidatos
