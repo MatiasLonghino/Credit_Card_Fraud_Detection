@@ -1,20 +1,47 @@
-"""Inicialización, utilidades SHA-256 y registro verificable en MLflow SQLite local."""
+"""Inicialización dual (DagsHub remoto o MLflow SQLite local), utilidades SHA-256 y registro verificable."""
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
 import mlflow
 from mlflow.tracking import MlflowClient
 import numpy as np
 from sklearn.base import BaseEstimator
 
 from src.config import (
+    DAGSHUB_MLFLOW_URI,
     MLFLOW_ARTIFACTS_DIR,
     MLFLOW_EXPERIMENTS,
-    MLFLOW_TRACKING_URI,
+    MLFLOW_LOCAL_TRACKING_URI,
+    PROJECT_ROOT,
 )
+
+
+def resolver_tracking_mlflow() -> tuple[str, bool, str]:
+    """Resuelve el backend MLflow: DagsHub si hay credenciales configuradas; SQLite local si faltan."""
+    env_path = PROJECT_ROOT / ".env"
+    if env_path.is_file():
+        load_dotenv(dotenv_path=env_path, override=False)
+
+    uri_env = os.getenv("MLFLOW_TRACKING_URI", "").strip()
+    user = os.getenv("MLFLOW_TRACKING_USERNAME", "").strip()
+    pwd = (os.getenv("MLFLOW_TRACKING_PASSWORD", "") or os.getenv("DAGSHUB_USER_TOKEN", "")).strip()
+
+    if user and pwd:
+        remote_uri = uri_env if uri_env.startswith(("http://", "https://")) else DAGSHUB_MLFLOW_URI
+        os.environ["MLFLOW_TRACKING_URI"] = remote_uri
+        os.environ["MLFLOW_TRACKING_USERNAME"] = user
+        os.environ["MLFLOW_TRACKING_PASSWORD"] = pwd
+        return remote_uri, True, "DagsHub remoto (credenciales detectadas)"
+
+    if uri_env.startswith(("sqlite:///", "file://")):
+        return uri_env, False, "URI local explícita en entorno"
+
+    return MLFLOW_LOCAL_TRACKING_URI, False, "Fallback automático local (sin credenciales DagsHub)"
 
 
 def sha_archivo(ruta: Path) -> str:
@@ -67,22 +94,49 @@ def escribir_sha256_manifiesto(carpeta: Path) -> dict[str, str]:
     return manifiesto
 
 
-def ensure_mlflow_experiments() -> dict[str, str]:
-    """Configura el tracking URI SQLite local y garantiza los 3 experimentos base."""
-    MLFLOW_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
-    mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
-    client = MlflowClient(tracking_uri=MLFLOW_TRACKING_URI)
+def _garantizar_experimentos(tracking_uri: str, es_remoto: bool) -> dict[str, str]:
+    """Crea/recupera los 3 experimentos base en el backend MLflow indicado."""
+    if not es_remoto:
+        MLFLOW_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+    mlflow.set_tracking_uri(tracking_uri)
+    client = MlflowClient(tracking_uri=tracking_uri)
 
     experiment_ids: dict[str, str] = {}
     for exp_name in MLFLOW_EXPERIMENTS:
         existing = client.get_experiment_by_name(exp_name)
         if existing is None:
-            artifact_uri = (MLFLOW_ARTIFACTS_DIR / exp_name).resolve().as_uri()
-            exp_id = client.create_experiment(exp_name, artifact_location=artifact_uri)
+            if es_remoto:
+                exp_id = client.create_experiment(exp_name)
+            else:
+                artifact_uri = (MLFLOW_ARTIFACTS_DIR / exp_name).resolve().as_uri()
+                exp_id = client.create_experiment(exp_name, artifact_location=artifact_uri)
         else:
             exp_id = existing.experiment_id
         experiment_ids[exp_name] = exp_id
     return experiment_ids
+
+
+def ensure_mlflow_experiments() -> dict[str, str]:
+    """Configura el tracking URI (DagsHub o local SQLite) y garantiza los 3 experimentos base."""
+    tracking_uri, es_remoto, _ = resolver_tracking_mlflow()
+    return _garantizar_experimentos(tracking_uri, es_remoto)
+
+
+def configurar_mlflow(nombre_experimento: str | None = None) -> dict[str, Any]:
+    """Inicializa MLflow en modo dual, activa opcionalmente un experimento e informa el backend."""
+    tracking_uri, es_remoto, motivo = resolver_tracking_mlflow()
+    experiment_ids = _garantizar_experimentos(tracking_uri, es_remoto)
+    if nombre_experimento is not None:
+        mlflow.set_experiment(nombre_experimento)
+    modo = "dagshub" if es_remoto else "local_sqlite"
+    print(f"[MLflow] Backend: {modo} ({motivo}) -> {tracking_uri}")
+    return {
+        "tracking_uri": tracking_uri,
+        "modo": modo,
+        "es_remoto": es_remoto,
+        "motivo": motivo,
+        "experiment_ids": experiment_ids,
+    }
 
 
 def log_parametros_seguros(params: dict[str, Any]) -> None:
@@ -104,7 +158,6 @@ def log_metricas_finitas(metrics: dict[str, Any]) -> None:
 
 
 if __name__ == "__main__":
-    ids = ensure_mlflow_experiments()
-    print(f"MLflow tracking URI: {MLFLOW_TRACKING_URI}")
-    for name, exp_id in ids.items():
+    info = configurar_mlflow()
+    for name, exp_id in info["experiment_ids"].items():
         print(f"  - Experiment '{name}' (id={exp_id})")

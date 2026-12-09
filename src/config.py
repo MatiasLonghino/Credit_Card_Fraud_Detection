@@ -32,8 +32,10 @@ COLOR_CLASE = {0: "#0072B2", 1: "#D55E00"}
 ETIQUETAS_CLASE = {0: "0 · Legítima", 1: "1 · Fraude"}
 
 MLFLOW_DB_PATH = PROJECT_ROOT / "mlflow.db"
-MLFLOW_TRACKING_URI = f"sqlite:///{MLFLOW_DB_PATH}"
+MLFLOW_LOCAL_TRACKING_URI = f"sqlite:///{MLFLOW_DB_PATH}"
+MLFLOW_TRACKING_URI = MLFLOW_LOCAL_TRACKING_URI
 MLFLOW_ARTIFACTS_DIR = PROJECT_ROOT / "mlartifacts"
+DAGSHUB_MLFLOW_URI = "https://dagshub.com/matiasgastonlonghino/Credit_Card_Fraud_Detection.mlflow"
 
 EXP_CLUSTERING = "01_Clustering"
 EXP_BENCHMARK = "02_Clasificacion_Benchmarks"

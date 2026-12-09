@@ -45,15 +45,35 @@ ESTRATEGIAS_ORDEN = (
     "smote_0.05_rus_1.00",
 )
 
+MICRO_SMOTE_ESTRATEGIAS = (
+    "smote_0.005",
+    "smote_0.010",
+    "smote_0.025",
+    "smote_0.050",
+    "smote_0.100",
+    "smote_0.250",
+)
+
 ETIQUETAS_ESTRATEGIA = {
     "none": "Baseline (sin balanceo)",
     "class_weight": "Class Weight / SPW",
     "rus_0.10": "RUS 0.10",
     "rus_1.00": "RUS 1.00",
+    "smote_0.005": "Micro-SMOTE 0.005",
+    "smote_0.010": "Micro-SMOTE 0.010",
+    "smote_0.025": "Micro-SMOTE 0.025",
+    "smote_0.050": "SMOTE 0.050",
+    "smote_0.100": "SMOTE 0.100",
+    "smote_0.250": "SMOTE 0.250",
     "smote_0.50": "SMOTE 0.50",
     "smote_1.00": "SMOTE 1.00",
     "smote_0.05_rus_1.00": "SMOTE 0.05 + RUS 1.00",
 }
+
+
+def etiqueta_estrategia(estrategia: str) -> str:
+    """Devuelve etiqueta legible incluso para ratios SMOTE/RUS parametrizados."""
+    return ETIQUETAS_ESTRATEGIA.get(estrategia, estrategia.replace("_", " ").upper())
 
 
 class XGBAutoBalanced(xgb.XGBClassifier):
@@ -103,9 +123,15 @@ class KMeansDistanciaFeatures(BaseEstimator, TransformerMixin):
         return np.concatenate([base, nuevas]) if len(base) else nuevas
 
 
-def crear_preprocesador(columnas: list[str] | tuple[str, ...] = ALL_FEATURES) -> ColumnTransformer:
-    """Escala Time y Amount con RobustScalerCronometrado y conserva el resto intacto."""
-    escalar = [c for c in SCALE_FEATURES if c in columnas]
+def crear_preprocesador(
+    columnas: list[str] | tuple[str, ...] = ALL_FEATURES,
+    escalar_todas: bool = False,
+) -> ColumnTransformer:
+    """Escala Time y Amount con RobustScalerCronometrado (o todas si escalar_todas=True)."""
+    if escalar_todas:
+        escalar = list(columnas)
+    else:
+        escalar = [c for c in SCALE_FEATURES if c in columnas]
     transformadores = [("robust", RobustScalerCronometrado(), escalar)] if escalar else []
     return ColumnTransformer(
         transformers=transformadores,
@@ -192,23 +218,25 @@ def construir_clasificador(
     raise ValueError(f"Familia no soportada: {familia}")
 
 
-def pasos_resampling(estrategia: str, random_state: int = RANDOM_STATE) -> list[tuple[str, Any]]:
+def pasos_resampling(
+    estrategia: str,
+    random_state: int = RANDOM_STATE,
+    k_neighbors: int = 5,
+) -> list[tuple[str, Any]]:
     """Devuelve los pasos de remuestreo auditados para ImbPipeline."""
     if estrategia in ("none", "class_weight"):
         return []
-    if estrategia == "rus_0.10":
-        return [("res", RandomUnderSamplerAuditado(sampling_strategy=0.10, random_state=random_state))]
-    if estrategia == "rus_1.00":
-        return [("res", RandomUnderSamplerAuditado(sampling_strategy=1.00, random_state=random_state))]
-    if estrategia == "smote_0.50":
-        return [("res", SMOTEAuditado(sampling_strategy=0.50, k_neighbors=5, random_state=random_state))]
-    if estrategia == "smote_1.00":
-        return [("res", SMOTEAuditado(sampling_strategy=1.00, k_neighbors=5, random_state=random_state))]
     if estrategia == "smote_0.05_rus_1.00":
         return [
-            ("res_smote", SMOTEAuditado(sampling_strategy=0.05, k_neighbors=5, random_state=random_state)),
+            ("res_smote", SMOTEAuditado(sampling_strategy=0.05, k_neighbors=k_neighbors, random_state=random_state)),
             ("res_rus", RandomUnderSamplerAuditado(sampling_strategy=1.00, random_state=random_state)),
         ]
+    if estrategia.startswith("rus_"):
+        ratio = float(estrategia.split("_", 1)[1])
+        return [("res", RandomUnderSamplerAuditado(sampling_strategy=ratio, random_state=random_state))]
+    if estrategia.startswith("smote_"):
+        ratio = float(estrategia.split("_", 1)[1])
+        return [("res", SMOTEAuditado(sampling_strategy=ratio, k_neighbors=k_neighbors, random_state=random_state))]
     raise ValueError(f"Estrategia de desbalanceo desconocida: {estrategia}")
 
 
@@ -219,14 +247,16 @@ def construir_pipeline(
     extra_transformer: BaseEstimator | None = None,
     columnas_entrada: list[str] | tuple[str, ...] = ALL_FEATURES,
     random_state: int = RANDOM_STATE,
+    escalar_todas: bool = False,
+    k_neighbors: int = 5,
 ) -> ImbPipeline:
     """Ensambla el pipeline anti-leakage dentro de imblearn.pipeline.Pipeline."""
-    pasos: list[tuple[str, Any]] = [("prep", crear_preprocesador(columnas_entrada))]
+    pasos: list[tuple[str, Any]] = [("prep", crear_preprocesador(columnas_entrada, escalar_todas=escalar_todas))]
     if k_features is not None and k_features < len(columnas_entrada):
         pasos.append(("sel", SelectKBest(score_func=f_classif, k=k_features)))
     if extra_transformer is not None:
         pasos.append(("extra", clone(extra_transformer)))
-    pasos.extend(pasos_resampling(estrategia, random_state=random_state))
+    pasos.extend(pasos_resampling(estrategia, random_state=random_state, k_neighbors=k_neighbors))
     pasos.append(("clf", clone(clf)))
     return ImbPipeline(pasos)
 
@@ -263,6 +293,8 @@ def evaluar_cv_completo(
     umbral: float = DEFAULT_THRESHOLD,
     beta: int = BETA_F2,
     hilos_blas: int = 8,
+    escalar_todas: bool = False,
+    k_neighbors: int = 5,
 ) -> tuple[dict[str, Any], np.ndarray, pd.DataFrame]:
     """Ejecuta Stratified K-Fold completo devolviendo resumen, OOF y detalle por fold."""
     oof_probs = np.full(len(y_train), np.nan, dtype=float)
@@ -281,6 +313,8 @@ def evaluar_cv_completo(
             k_features=k_features,
             extra_transformer=extra_transformer,
             columnas_entrada=list(X_train.columns),
+            escalar_todas=escalar_todas,
+            k_neighbors=k_neighbors,
         )
 
         with threadpool_limits(limits=hilos_blas), warnings.catch_warnings():
@@ -336,7 +370,7 @@ def evaluar_cv_completo(
         "Config": nombre_config,
         "Familia": familia,
         "Estrategia": estrategia,
-        "Estrategia_label": ETIQUETAS_ESTRATEGIA[estrategia],
+        "Estrategia_label": etiqueta_estrategia(estrategia),
         "Modo_features": modo_features,
         "n_features_mean": float(np.mean(n_feats_folds)),
         "features_consenso": ",".join(consenso),

@@ -418,3 +418,216 @@ def calcular_curvas_aprendizaje(
                 "val_f2": m_val["f2_score"],
             })
     return pd.DataFrame(filas)
+
+
+def tabla_umbrales_bancarios(
+    y_true: pd.Series | np.ndarray,
+    prob: np.ndarray,
+    amounts: pd.Series | np.ndarray | None = None,
+    tau_f2: float | None = None,
+    tau_f1: float | None = None,
+    recall_targets: tuple[float, ...] = (0.80, 0.85, 0.90),
+    y_ref_umbrales: pd.Series | np.ndarray | None = None,
+    prob_ref_umbrales: np.ndarray | None = None,
+) -> pd.DataFrame:
+    """Construye la matriz de decisión bancaria comparando umbrales estándar, F2, F1 y Recall SLA.
+
+    Si se pasan y_ref_umbrales/prob_ref_umbrales (por ejemplo OOF de entrenamiento), los
+    umbrales para los objetivos de Recall SLA se calibran sin fuga y se evalúan sobre y_true/prob.
+    """
+    y_arr = np.asarray(y_true, dtype=int)
+    p_arr = np.asarray(prob, dtype=float)
+    n_legit = max(1, int((y_arr == 0).sum()))
+
+    y_ref = y_arr if y_ref_umbrales is None else np.asarray(y_ref_umbrales, dtype=int)
+    p_ref = p_arr if prob_ref_umbrales is None else np.asarray(prob_ref_umbrales, dtype=float)
+
+    if tau_f2 is None:
+        tau_f2, _ = optimizar_umbral_metrica(y_ref, p_ref, beta=2.0)
+    if tau_f1 is None:
+        tau_f1, _ = optimizar_umbral_metrica(y_ref, p_ref, beta=1.0)
+
+    eq_ref = equivalencias_operativas(y_ref, p_ref, recalls=recall_targets, precisions=())
+    politicas: list[tuple[str, float]] = [
+        ("TH-01 · Estándar (0,50)", 0.50),
+        ("TH-02 · Primario Banco (τ*F2)", float(tau_f2)),
+        ("TH-03 · Equilibrado (τ*F1)", float(tau_f1)),
+    ]
+    for idx_r, rec_obj in enumerate(recall_targets, start=4):
+        fila_eq = eq_ref[(eq_ref["criterio"] == "recall") & (eq_ref["objetivo"] == rec_obj)]
+        if not fila_eq.empty and np.isfinite(fila_eq.iloc[0].get("threshold", np.nan)):
+            politicas.append((f"TH-0{idx_r} · Step-Up Recall ≥ {int(round(rec_obj * 100))} %", float(fila_eq.iloc[0]["threshold"])))
+
+    filas: list[dict[str, Any]] = []
+    tp_base = fp_base = None
+    for nombre, tau in politicas:
+        m = calcular_metricas_completas(y_arr, p_arr, umbral=tau, beta=BETA_F2, amounts=amounts)
+        tp = int(m["tp"])
+        fp = int(m["fp"])
+        if tp_base is None:
+            tp_base, fp_base = tp, fp
+            delta_fp_por_tp = np.nan
+        else:
+            d_tp = tp - tp_base
+            d_fp = fp - fp_base
+            delta_fp_por_tp = float(d_fp / d_tp) if d_tp > 0 else np.nan
+        fila = {
+            "Politica": nombre,
+            "Umbral": round(tau, 4),
+            "TP": tp,
+            "FP": fp,
+            "FN": int(m["fn"]),
+            "Recall": float(m["recall"]),
+            "Precision": float(m["precision"]),
+            "F1": float(m["f1_score"]),
+            "F2": float(m["f2_score"]),
+            "Alertas_1k_legit": 1000.0 * fp / n_legit,
+            "Delta_FP_por_TP": delta_fp_por_tp,
+        }
+        if amounts is not None:
+            fila["Monto_TP"] = float(m["monto_detectado_tp"])
+            fila["Monto_FN"] = float(m["monto_perdido_fn"])
+            fila["Recuperacion_pct"] = float(m["monto_recuperado_pct"])
+        filas.append(fila)
+    return pd.DataFrame(filas)
+
+
+def bootstrap_metricas_test(
+    y_true: pd.Series | np.ndarray,
+    prob: np.ndarray,
+    umbral: float,
+    amounts: pd.Series | np.ndarray | None = None,
+    n_boot: int = 2000,
+    random_state: int = 42,
+) -> dict[str, tuple[float, float, float]]:
+    """Calcula media e IC 95 % por bootstrap estratificado (preserva prevalencia de fraudes)."""
+    y_arr = np.asarray(y_true, dtype=int)
+    p_arr = np.asarray(prob, dtype=float)
+    amt_arr = None if amounts is None else np.asarray(amounts, dtype=float)
+
+    idx_pos = np.flatnonzero(y_arr == 1)
+    idx_neg = np.flatnonzero(y_arr == 0)
+    rng = np.random.default_rng(random_state)
+
+    metricas_acum: dict[str, list[float]] = {
+        "average_precision": [],
+        "pr_auc": [],
+        "roc_auc": [],
+        "f2_score": [],
+        "f1_score": [],
+        "recall": [],
+        "precision": [],
+    }
+    if amt_arr is not None:
+        metricas_acum["monto_recuperado_pct"] = []
+
+    for _ in range(n_boot):
+        s_pos = rng.choice(idx_pos, size=len(idx_pos), replace=True)
+        s_neg = rng.choice(idx_neg, size=len(idx_neg), replace=True)
+        idx = np.concatenate([s_neg, s_pos])
+        yb = y_arr[idx]
+        pb = np.clip(p_arr[idx], 0.0, 1.0)
+        pred = (pb >= umbral).astype(int)
+
+        tp = int(np.sum((yb == 1) & (pred == 1)))
+        fp = int(np.sum((yb == 0) & (pred == 1)))
+        fn = int(np.sum((yb == 1) & (pred == 0)))
+        prec = _dividir(tp, tp + fp)
+        rec = _dividir(tp, tp + fn)
+        f1 = _dividir(2 * tp, 2 * tp + fp + fn)
+        f2 = _dividir(5 * tp, 5 * tp + fp + 4 * fn)
+
+        p_c, r_c, _ = precision_recall_curve(yb, pb, pos_label=1)
+        metricas_acum["pr_auc"].append(float(auc(r_c, p_c)))
+        metricas_acum["average_precision"].append(float(average_precision_score(yb, pb)))
+        metricas_acum["roc_auc"].append(float(roc_auc_score(yb, pb)))
+        metricas_acum["f2_score"].append(f2)
+        metricas_acum["f1_score"].append(f1)
+        metricas_acum["recall"].append(rec)
+        metricas_acum["precision"].append(prec)
+
+        if amt_arr is not None:
+            amtb = amt_arr[idx]
+            mt = float(amtb[yb == 1].sum())
+            mtp = float(amtb[(yb == 1) & (pred == 1)].sum())
+            metricas_acum["monto_recuperado_pct"].append(100.0 * mtp / mt if mt > 0 else 0.0)
+
+    resumen: dict[str, tuple[float, float, float]] = {}
+    for k, vals in metricas_acum.items():
+        arr = np.asarray(vals, dtype=float)
+        resumen[k] = (
+            float(np.mean(arr)),
+            float(np.quantile(arr, 0.025)),
+            float(np.quantile(arr, 0.975)),
+        )
+    return resumen
+
+
+def analizar_errores_test(
+    X_test: pd.DataFrame,
+    y_test: pd.Series | np.ndarray,
+    prob: np.ndarray,
+    umbral: float,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Desglosa TP/FP/FN/TN por tramos de importe y estadísticos de probabilidad."""
+    y_arr = np.asarray(y_test, dtype=int)
+    p_arr = np.asarray(prob, dtype=float)
+    pred = (p_arr >= umbral).astype(int)
+    amt = X_test["Amount"].to_numpy(dtype=float)
+
+    tramos = pd.cut(
+        amt,
+        bins=[-0.01, 10.0, 100.0, 500.0, float("inf")],
+        labels=["<$10", "$10–$100", "$100–$500", ">$500"],
+    )
+    df_tmp = pd.DataFrame({
+        "Tramo": tramos,
+        "y": y_arr,
+        "pred": pred,
+        "prob": p_arr,
+        "amount": amt,
+    })
+
+    filas_tramo: list[dict[str, Any]] = []
+    for tramo, g in df_tmp.groupby("Tramo", observed=False):
+        n_fra = int((g["y"] == 1).sum())
+        tp = int(((g["y"] == 1) & (g["pred"] == 1)).sum())
+        fn = int(((g["y"] == 1) & (g["pred"] == 0)).sum())
+        fp = int(((g["y"] == 0) & (g["pred"] == 1)).sum())
+        filas_tramo.append({
+            "Tramo_Amount": str(tramo),
+            "Total_tx": len(g),
+            "Fraudes_reales": n_fra,
+            "TP": tp,
+            "FN": fn,
+            "FP": fp,
+            "Recall_tramo": _dividir(tp, n_fra),
+            "Monto_TP": float(g.loc[(g["y"] == 1) & (g["pred"] == 1), "amount"].sum()),
+            "Monto_FN": float(g.loc[(g["y"] == 1) & (g["pred"] == 0), "amount"].sum()),
+        })
+
+    categoria = np.select(
+        [
+            (y_arr == 1) & (pred == 1),
+            (y_arr == 0) & (pred == 1),
+            (y_arr == 1) & (pred == 0),
+            (y_arr == 0) & (pred == 0),
+        ],
+        ["TP · Fraude detectado", "FP · Falsa alerta", "FN · Fraude omitido", "TN · Legítima correcta"],
+        default="Otros",
+    )
+    df_tmp["Categoria"] = categoria
+    df_scores = (
+        df_tmp.groupby("Categoria", observed=False)
+        .agg(
+            N=("prob", "size"),
+            Prob_min=("prob", "min"),
+            Prob_mediana=("prob", "median"),
+            Prob_p75=("prob", lambda s: float(np.quantile(s, 0.75))),
+            Prob_max=("prob", "max"),
+            Amount_mediana=("amount", "median"),
+            Amount_total=("amount", "sum"),
+        )
+        .reset_index()
+    )
+    return pd.DataFrame(filas_tramo), df_scores

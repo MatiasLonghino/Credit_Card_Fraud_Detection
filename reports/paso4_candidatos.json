@@ -1,20 +1,20 @@
 [
   {
-    "Config": "XGBClassifier_none_30D",
-    "Familia": "XGBClassifier",
-    "Estrategia": "none",
+    "Config": "RandomForestClassifier_smote_0.010_30D",
+    "Familia": "RandomForestClassifier",
+    "Estrategia": "smote_0.010",
     "Modo_features": "30D",
-    "val_average_precision_mean": 0.8462536063319609,
-    "average_precision_gap": 0.15276476748377965,
+    "val_average_precision_mean": 0.8441754772695524,
+    "average_precision_gap": 0.13519521261769363,
     "aporta_kmeans_fe": false
   },
   {
-    "Config": "RandomForestClassifier_none_30D",
-    "Familia": "RandomForestClassifier",
-    "Estrategia": "none",
+    "Config": "XGBClassifier_smote_0.100_30D",
+    "Familia": "XGBClassifier",
+    "Estrategia": "smote_0.100",
     "Modo_features": "30D",
-    "val_average_precision_mean": 0.8378040060203708,
-    "average_precision_gap": 0.14388004705632185,
+    "val_average_precision_mean": 0.8427135013771364,
+    "average_precision_gap": 0.14100996534704624,
     "aporta_kmeans_fe": false
   },
   {
@@ -36,12 +36,21 @@
     "aporta_kmeans_fe": false
   },
   {
-    "Config": "LogisticRegression_none_L1_C0.1",
+    "Config": "LogisticRegression_smote_0.005_L2_C1.0",
     "Familia": "LogisticRegression",
-    "Estrategia": "none",
-    "Modo_features": "L1_C0.1",
-    "val_average_precision_mean": 0.755334456506821,
-    "average_precision_gap": 0.007863736242610941,
+    "Estrategia": "smote_0.005",
+    "Modo_features": "L2_C1.0",
+    "val_average_precision_mean": 0.7621267366780208,
+    "average_precision_gap": 0.009295138957526983,
+    "aporta_kmeans_fe": false
+  },
+  {
+    "Config": "XGBClassifier_smote_0.005_30D",
+    "Familia": "XGBClassifier",
+    "Estrategia": "smote_0.005",
+    "Modo_features": "30D",
+    "val_average_precision_mean": 0.8455699420006528,
+    "average_precision_gap": 0.1497640651690333,
     "aporta_kmeans_fe": false
   },
   {
