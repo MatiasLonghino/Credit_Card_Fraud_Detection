@@ -19,11 +19,12 @@ from mlflow.entities import Metric, Param
 from threadpoolctl import threadpool_limits
 
 from experimentos import (
-    configuracion_efectiva, entrenar_modelo, figura_confusiones_oof, generar_artefactos, json_canonico,
+    calcular_metricas, configuracion_efectiva, entrenar_modelo, figura_confusiones_oof, generar_artefactos, json_canonico,
     huella_indices, probabilidad_positiva, sha_archivo, usa_smote_en_pipeline, validar_modelo,
 )
 import remuestreo
 import smote_audit
+import escalado_audit
 
 
 REPOSITORIO = "https://dagshub.com/matiasgastonlonghino/Credit_Card_Fraud_Detection"
@@ -99,6 +100,13 @@ def _params_mlflow(efectiva, identidad, metricas):
         plano.update({f"sampler__{k}": v for k, v in efectiva["balanceo"]["params"].items()})
     if "referencia_remuestreo" in efectiva:
         plano["seleccion_por_fold_sha256"] = json_canonico(efectiva["referencia_remuestreo"]["seleccion"])
+    if "fase_escalado" in efectiva:
+        plano.update(variables_escaladas=efectiva["preprocesamiento"]["columnas"])
+        plano.update({f"robust__{k}": v for k, v in efectiva["preprocesamiento"]["escalador"].items()})
+        plano.update({f"sampler__{k}": v for k, v in efectiva["balanceo"]["params"].items()})
+    if _es_barrido_smote(efectiva):
+        plano["reference_run_id"] = efectiva["fase_escalado"]["run_id"]
+        plano.update({k: metricas[k] for k in ("refit_fraudes_reales", "refit_fraudes_sinteticos", "refit_legitimas")})
     if efectiva["balanceo"]["metodo"] == "smote_rus":
         etapas = ("smote", "rus")
         orden = efectiva["balanceo"]["params"]["pasos"]
@@ -202,6 +210,10 @@ def verificar_experimento(cliente, run_id, efectiva, identidad, contexto, tempor
                 comparacion = comparacion.rename(columns={"Undersampling": "SMOTE"})
             tablas["comparacion_folds"] = comparacion
             tablas["seleccion_refit_sha256"] = hash_refit
+    if "fase_escalado" in efectiva:
+        datos_fase = _verificar_fase_escalado(run, descargado, efectiva, contexto, modelo, metricas)
+        if tablas is not None:
+            tablas.update(datos_fase)
     return run, metricas
 
 
@@ -217,7 +229,7 @@ def recuperar_experimentos(cliente, experimento_id, identidad):
 
 
 def _preparar_registro(carpeta, contexto, efectiva, identidad, modelo, folds, oof, resumen, progreso,
-                       detalle_remuestreo=None):
+                       detalle_remuestreo=None, auditoria_escalado=None):
     opciones, X, y = contexto["opciones"], contexto["X"], contexto["y"]
     generar_artefactos(carpeta, folds, y, oof, opciones["umbral"])
     if efectiva.get("confusion_oof_doble"):
@@ -251,6 +263,12 @@ def _preparar_registro(carpeta, contexto, efectiva, identidad, modelo, folds, oo
     destino = carpeta / "modelo"
     versiones = efectiva["versiones"]
     codigo_modelo = None
+    if auditoria_escalado is not None:
+        auditoria_escalado.to_csv(carpeta / "auditoria_escalado.csv", index=False)
+        _tabla_oof(contexto, oof).to_csv(carpeta / "probabilidades_oof.csv", index=False)
+        codigo_modelo = [escalado_audit.__file__, smote_audit.__file__, remuestreo.__file__]
+        if efectiva["balanceo"]["metodo"] == "smote":
+            auditoria_escalado.to_csv(carpeta / "remuestreo.csv", index=False)
     if detalle_remuestreo is not None:
         detalle_remuestreo["remuestreo"].to_csv(carpeta / "remuestreo.csv", index=False)
         detalle_remuestreo["comparacion_folds"].to_csv(carpeta / "comparacion_baseline_folds.csv", index=False)
@@ -299,6 +317,8 @@ def registrar_experimento(cliente, experimento_id, config, efectiva, identidad, 
     }
     if "baseline" in efectiva:
         tags["baseline_run_id"] = efectiva["baseline"]["run_id"]
+    if "fase_escalado" in efectiva:
+        tags.update(_tags_fase_escalado(efectiva))
     run = cliente.create_run(experimento_id, tags=tags, run_name=config["nombre_run"])
     run_id = run.info.run_id
     try:
@@ -499,6 +519,123 @@ def _huella_train(contexto):
     )
 
 
+def _tags_fase_escalado(efectiva):
+    tags = {"phase": "2", "stage": "scaling", "algorithm": "XGBoost", "scaling_method": "robust",
+            "scaling_scope": "full", "reference_run_id": efectiva["fase_escalado"]["run_id"]}
+    if _es_barrido_smote(efectiva):
+        tags.update(stage="smote_sampling_strategy", set="2")
+    return tags
+
+
+def _es_barrido_smote(efectiva):
+    return efectiva.get("fase_escalado", {}).get("stage") == "smote_sampling_strategy"
+
+
+def verificar_disponibilidad_ids(cliente, experimento_id, configuraciones, catalogo, contexto):
+    for exp, config in configuraciones.items():
+        efectiva = configuracion_efectiva(config, catalogo, contexto)
+        identidad = hashlib.sha256(json_canonico(efectiva).encode()).hexdigest()
+        _verificar_id_fase(cliente, experimento_id, exp, identidad)
+
+
+def _verificar_id_fase(cliente, experimento_id, exp, identidad):
+    runs = cliente.search_runs([experimento_id], filter_string=f"tags.experiment_id = '{exp}'", max_results=2)
+    if len(runs) > 1 or any(r.data.tags.get("experiment_identity") != identidad or r.info.status != "FINISHED"
+                            for r in runs):
+        raise RuntimeError(f"El ID {exp} ya está asociado a otro run o a un registro incompleto.")
+
+
+def _tabla_oof(contexto, probabilidades):
+    y = contexto["y"]
+    asignacion = np.zeros(len(y), dtype=int)
+    for numero, (_, val) in enumerate(contexto["folds"], start=1):
+        asignacion[val] = numero
+    return pd.DataFrame({"observacion": y.index.to_numpy(), "fold": asignacion,
+                         "clase_real": y.to_numpy(), "probabilidad_fraude": probabilidades})
+
+
+def _metricas_calibracion(y, oof):
+    prevalencia = float(y.mean())
+    media = float(np.mean(oof))
+    return {"oof_brier_score": float(np.mean((np.asarray(y) - oof) ** 2)),
+            "oof_probabilidad_media": media, "oof_sesgo_medio": media - prevalencia}
+
+
+def brier_validacion_por_fold(contexto, oof):
+    y = contexto["y"].to_numpy()
+    return [float(np.mean((y[val] - oof[val]) ** 2)) for _, val in contexto["folds"]]
+
+
+def _filas_escalado(contexto, efectiva):
+    y = contexto["y"]
+    params = efectiva["balanceo"]["params"]
+    for nombre, posiciones in [*( (str(i), train) for i, (train, _) in enumerate(contexto["folds"], 1)),
+                                ("refit", np.arange(len(y)))]:
+        etiquetas = y.iloc[posiciones]
+        fraudes = int(etiquetas.sum())
+        legitimas = len(etiquetas) - fraudes
+        sinteticos = int(legitimas * params["sampling_strategy"]) - fraudes if params else 0
+        total = len(etiquetas) + sinteticos
+        fila = {"fold": nombre, "train_sha256": huella_indices(etiquetas.index),
+                "variables_escaladas": contexto["X"].shape[1], "legitimas": legitimas,
+                "fraudes_reales": fraudes, "fraudes_sinteticos": sinteticos, "filas_ajuste": total}
+        if _es_barrido_smote(efectiva):
+            fraudes_finales = fraudes + sinteticos
+            fila.update(fraudes_finales=fraudes_finales, ratio_efectivo=fraudes_finales / legitimas,
+                        prevalencia_fraude=fraudes_finales / total, proporcion_sinteticos=sinteticos / fraudes_finales,
+                        sinteticos_por_real=sinteticos / fraudes, factor_expansion=total / len(etiquetas))
+        yield fila
+
+
+def _auditar_fase_escalado(escalados, registros, contexto, efectiva):
+    esperadas = list(_filas_escalado(contexto, efectiva))
+    columnas = tuple(contexto["metadatos"]["predictoras"])
+    smote = efectiva["balanceo"]["metodo"] == "smote"
+    muestreos = registros if smote else [None] * len(esperadas)
+    if not smote and registros:
+        raise ValueError("El Baseline con escalado completo ejecutó un sampler.")
+    for (indices, nombres), fila, muestra in zip(escalados, esperadas, muestreos, strict=True):
+        if nombres != columnas or huella_indices(indices) != fila["train_sha256"]:
+            raise ValueError("El escalador recibió variables o índices distintos del entrenamiento esperado.")
+        if muestra is not None:
+            if (not np.array_equal(muestra["indices_train"], indices) or muestra["scaling_time"] <= 0
+                    or muestra["fraudes_sinteticos"] != fila["fraudes_sinteticos"]
+                    or muestra["fraudes_reales"] != fila["fraudes_reales"]
+                    or muestra["legitimas_despues"] != fila["legitimas"]):
+                raise ValueError("La auditoría SMOTE difiere de la composición esperada del fold.")
+            fila.update(scaling_time=muestra["scaling_time"], sampling_time=muestra["sampling_time"])
+    return pd.DataFrame(esperadas)
+
+
+def _verificar_fase_escalado(run, carpeta, efectiva, contexto, modelo, metricas):
+    if any(run.data.tags.get(k) != v for k, v in _tags_fase_escalado(efectiva).items()):
+        raise ValueError("Los tags del experimento de escalado no coinciden.")
+    columnas = contexto["metadatos"]["predictoras"]
+    preprocesamiento = modelo.named_steps["preprocesamiento"]
+    if (list(preprocesamiento.feature_names_in_) != columnas
+            or list(preprocesamiento.named_transformers_["robust"].feature_names_in_) != columnas):
+        raise ValueError("El pipeline recuperado difiere del orden de las predictoras.")
+    muestra = preprocesamiento.transform(_muestra_train(contexto))
+    if muestra.shape[1] != len(columnas) or not np.isfinite(muestra).all():
+        raise ValueError("La transformación de control contiene datos no finitos o incompletos.")
+    oof = pd.read_csv(carpeta / "probabilidades_oof.csv", float_precision="round_trip")
+    prob = oof["probabilidad_fraude"].to_numpy()
+    pd.testing.assert_frame_equal(oof, _tabla_oof(contexto, prob), check_dtype=False)
+    opciones = contexto["opciones"]
+    calculadas = {f"oof_{k}": v for k, v in
+                  calcular_metricas(contexto["y"], prob, opciones["umbral"], opciones["beta"]).items()}
+    calculadas.update(_metricas_calibracion(contexto["y"], prob))
+    for clave, valor in calculadas.items():
+        np.testing.assert_allclose(valor, metricas[clave], atol=1e-10, rtol=0, err_msg=clave)
+    auditoria = pd.read_csv(carpeta / "auditoria_escalado.csv", dtype={"fold": str})
+    esperada = pd.DataFrame(_filas_escalado(contexto, efectiva))
+    pd.testing.assert_frame_equal(auditoria[esperada.columns], esperada)
+    if _es_barrido_smote(efectiva):
+        folds = pd.read_csv(carpeta / "folds.csv")
+        np.testing.assert_allclose(folds["val_brier_score"], brier_validacion_por_fold(contexto, prob), atol=1e-12, rtol=0)
+    return {"auditoria_escalado": auditoria, "probabilidades_oof": prob}
+
+
 def ejecutar_experimento(config, catalogo, contexto, conexion, raiz, progreso=print, solo_recuperar=False,
                          baselines=None, referencia_remuestreo=None):
     cliente, experimento_id = conexion
@@ -511,7 +648,8 @@ def ejecutar_experimento(config, catalogo, contexto, conexion, raiz, progreso=pr
         descarga = Path(trabajo) / "descarga"
         descarga.mkdir()
         referencia = None
-        detalle = None
+        fase_escalado = "fase_escalado" in efectiva
+        detalle = {} if fase_escalado else None
         if config.get("baseline"):
             origen_baseline = Path(trabajo) / "baseline"
             origen_baseline.mkdir()
@@ -525,6 +663,8 @@ def ejecutar_experimento(config, catalogo, contexto, conexion, raiz, progreso=pr
                 codigo_auditoria = Path(remuestreo.__file__).read_text(encoding="utf-8")
                 efectiva["sampler_audit_sha256"] = hashlib.sha256(codigo_auditoria.encode()).hexdigest()
         identidad = hashlib.sha256(json_canonico(efectiva).encode()).hexdigest()
+        if _es_barrido_smote(efectiva):
+            _verificar_id_fase(cliente, experimento_id, config["id"], identidad)
         existente = recuperar_experimentos(cliente, experimento_id, identidad)
         if existente:
             run, metricas = verificar_experimento(
@@ -534,8 +674,8 @@ def ejecutar_experimento(config, catalogo, contexto, conexion, raiz, progreso=pr
         else:
             if solo_recuperar:
                 raise RuntimeError(f'Falta un run verificado para {config["id"]} con identidad {identidad}.')
-            huella_antes = _huella_train(contexto) if referencia is not None else None
-            with remuestreo.medir_remuestreo() as registros:
+            huella_antes = _huella_train(contexto) if referencia is not None or fase_escalado else None
+            with remuestreo.medir_remuestreo() as registros, escalado_audit.medir_escalado() as escalados:
                 folds, oof, resumen = validar_modelo(config, catalogo, contexto, progreso)
                 progreso(f'{config["id"]} · ajuste sobre Train completo')
                 modelo, resumen["refit_time"] = entrenar_modelo(
@@ -548,14 +688,29 @@ def ejecutar_experimento(config, catalogo, contexto, conexion, raiz, progreso=pr
                 detalle = _detalle_remuestreo(
                     registros, folds, contexto, referencia, resumen, referencia_remuestreo, pasos,
                 )
+            auditoria = None
+            if fase_escalado:
+                if _huella_train(contexto) != huella_antes:
+                    raise ValueError("El escalado alteró las observaciones originales de Train.")
+                auditoria = _auditar_fase_escalado(escalados, registros, contexto, efectiva)
+                resumen.update(_metricas_calibracion(contexto["y"], oof))
+                if _es_barrido_smote(efectiva):
+                    folds["val_brier_score"] = brier_validacion_por_fold(contexto, oof)
+                    resumen["val_brier_score_mean"] = folds["val_brier_score"].mean()
+                    resumen["val_brier_score_std"] = folds["val_brier_score"].std()
+                    resumen.update({f"refit_{k}": auditoria[k].iloc[-1] for k in
+                                    ("fraudes_reales", "fraudes_sinteticos", "legitimas")})
             carpeta.mkdir()
             parametros, metricas, huellas = _preparar_registro(
-                carpeta, contexto, efectiva, identidad, modelo, folds, oof, resumen, progreso, detalle
+                carpeta, contexto, efectiva, identidad, modelo, folds, oof, resumen, progreso,
+                detalle if referencia is not None else None, auditoria,
             )
             del modelo
             existente = recuperar_experimentos(cliente, experimento_id, identidad)
             if existente:
                 raise RuntimeError(f"El run {existente.info.run_id} se registró durante el ajuste. Volvé a ejecutar para recuperarlo.")
+            if _es_barrido_smote(efectiva):
+                _verificar_id_fase(cliente, experimento_id, config["id"], identidad)
             run, metricas = registrar_experimento(
                 cliente, experimento_id, config, efectiva, identidad, contexto, carpeta,
                 str(descarga), parametros, metricas, huellas,
@@ -572,6 +727,11 @@ def ejecutar_experimento(config, catalogo, contexto, conexion, raiz, progreso=pr
         "datos", "opciones", "preprocesamiento", "code_sha256", "feature_selection", "tuning",
     )}
     resultado["protocolo_sha256"] = hashlib.sha256(json_canonico(protocolo).encode()).hexdigest()
+    if fase_escalado:
+        if origen == "Registrado":
+            resultado.update(folds=folds, auditoria_escalado=auditoria, probabilidades_oof=oof)
+        else:
+            resultado.update(detalle)
     if referencia is not None:
         base = referencia["run"]
         resultado["referencia"] = {

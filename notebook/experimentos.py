@@ -147,7 +147,15 @@ def _crear_pipeline_ampliado(config, catalogo):
     return pipeline
 
 
-crear_pipeline = _crear_pipeline_ampliado
+def crear_pipeline(config, catalogo):
+    pipeline = _crear_pipeline_ampliado(config, catalogo)
+    if config.get("fase_escalado"):
+        from escalado_audit import RobustScalerAuditado
+
+        prep = pipeline.named_steps["preprocesamiento"]
+        nombre, escalador, columnas = prep.transformers[0]
+        prep.transformers = [(nombre, RobustScalerAuditado(**escalador.get_params()), columnas)]
+    return pipeline
 
 
 def sha_archivo(ruta):
@@ -345,6 +353,14 @@ def configuracion_efectiva(config, catalogo, contexto):
     else:
         estrategia = {"metodo": "none", "params": {}}
     usa_smote = usa_smote_en_pipeline(estrategia)
+    if config.get("fase_escalado"):
+        import escalado_audit
+
+        codigo_escalado = Path(escalado_audit.__file__).read_bytes().replace(b"\r\n", b"\n")
+        identidad_fase = {"fase_escalado": config["fase_escalado"],
+                          "codigo_escalado_sha256": hashlib.sha256(codigo_escalado).hexdigest()}
+    else:
+        identidad_fase = {}
     return {
         "set": config["set"], "experiment_id": config["id"], "algorithm": config["algoritmo"],
         "model_family": catalogo[config["algoritmo"]]["familia"],
@@ -361,6 +377,7 @@ def configuracion_efectiva(config, catalogo, contexto):
         "versiones": contexto["versiones"] | {pkg: version(pkg) for pkg in entrada.get("dependencias", ())},
         "code_sha256": hashlib.sha256("\n".join(map(inspect.getsource, cientificas)).encode()).hexdigest(),
         "feature_selection": False, "tuning": False,
+        **identidad_fase,
         **({"confusion_oof_doble": True} if config.get("confusion_oof_doble") else {}),
         **({"codigo_pipeline_balanceado_sha256":
             hashlib.sha256(inspect.getsource(_crear_pipeline_ampliado).encode()).hexdigest()} if usa_smote else {}),
@@ -449,7 +466,7 @@ def presentar_comparacion(resultados, ampliar=False):
     return tabla
 
 
-def figura_confusiones_oof(tabla, por_fila=4):
+def figura_confusiones_oof(tabla, por_fila=4, etiquetas=("Legítima", "Fraude")):
     columnas = min(por_fila, len(tabla))
     filas = (len(tabla) + columnas - 1) // columnas
     fig, ejes = plt.subplots(filas, columnas, figsize=(3.5 * columnas, 3.25 * filas),
@@ -458,7 +475,7 @@ def figura_confusiones_oof(tabla, por_fila=4):
         matriz = np.array([[r.oof_tn, r.oof_fp], [r.oof_fn, r.oof_tp]], dtype=int)
         proporciones = matriz / matriz.sum(axis=1, keepdims=True)
         np.testing.assert_allclose(proporciones.sum(axis=1), [1, 1])
-        grafico = ConfusionMatrixDisplay(proporciones, display_labels=["Legítima", "Fraude"])
+        grafico = ConfusionMatrixDisplay(proporciones, display_labels=etiquetas)
         grafico.plot(ax=ax, cmap="Blues", colorbar=False, im_kw={"vmin": 0, "vmax": 1})
         for i, j in np.ndindex(matriz.shape):
             cantidad, porcentaje = f"{matriz[i, j]:,}", f"{proporciones[i, j]:.2%}"
@@ -470,10 +487,10 @@ def figura_confusiones_oof(tabla, por_fila=4):
     return fig
 
 
-def mostrar_confusiones_oof(tabla, por_fila=4):
+def mostrar_confusiones_oof(tabla, por_fila=4, etiquetas=("Legítima", "Fraude")):
     from IPython.display import display
 
-    fig = figura_confusiones_oof(tabla, por_fila=por_fila)
+    fig = figura_confusiones_oof(tabla, por_fila=por_fila, etiquetas=etiquetas)
     display(fig)
     plt.close(fig)
 
