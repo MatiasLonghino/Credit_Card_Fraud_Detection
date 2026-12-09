@@ -6,6 +6,9 @@
 .env.*
 !.env.example
 !.env.template
+credentials.json
+*.pem
+*.key
 
 # Entornos virtuales y caché de Python
 .venv/
@@ -17,7 +20,24 @@ __pycache__/
 .ipynb_checkpoints/
 
 # Seguimiento local de MLflow
-/mlruns/
-/mlartifacts/
-/mlflow.db
-/mlflow.db-*
+mlruns/
+mlartifacts/
+mlflow.db
+mlflow.db-*
+
+# Checkpoints locales de Optuna y archivos temporales
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.tmp
+*.temp
+*.bak
+
+# Modelos y artefactos locales
+models/
+artifacts/
+*.pkl
+*.pickle
+*.joblib
+*.ubj
