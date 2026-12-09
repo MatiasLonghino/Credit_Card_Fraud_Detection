@@ -230,15 +230,16 @@ def graficar_remuestreo(tabla):
         _mostrar(fig)
 
 
-def puntos_operativos(y, probabilidades):
-    """Evalúa todos los cortes alcanzables con la regla probabilidad >= umbral."""
-    y, prob = np.asarray(y, dtype=int), np.asarray(probabilidades)
-    orden = np.argsort(prob, kind="stable")
-    valores = np.unique(np.r_[0., .5, 1., prob])
-    idx = np.searchsorted(prob[orden], valores, side="left")
-    fraudes_antes = np.r_[0, np.cumsum(y[orden])][idx]
-    tp = int(y.sum()) - fraudes_antes
-    fp = len(y) - idx - tp
+def puntos_operativos(y, probabilidades, umbrales=None):
+    """Evalúa cortes con la regla probabilidad >= umbral, sin separar empates."""
+    y, prob = np.asarray(y, dtype=int), np.asarray(probabilidades, dtype=float)
+    valores = np.unique(np.r_[0., .5, 1., prob] if umbrales is None else np.asarray(umbrales, dtype=float))
+    orden = np.argsort(prob, kind="stable")[::-1]
+    scores = prob[orden]
+    finales = np.r_[np.flatnonzero(scores[1:] != scores[:-1]) + 1, len(scores)] if len(scores) else np.empty(0, dtype=int)
+    grupos = np.searchsorted(-scores[finales - 1], -valores, side="right")
+    tp = np.r_[0, np.cumsum(y[orden])[finales - 1]][grupos]
+    fp = np.r_[0, finales][grupos] - tp
     fn, tn = int(y.sum()) - tp, len(y) - int(y.sum()) - fp
 
     def cociente(a, b):

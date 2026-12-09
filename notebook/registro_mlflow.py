@@ -229,7 +229,7 @@ def recuperar_experimentos(cliente, experimento_id, identidad):
 
 
 def _preparar_registro(carpeta, contexto, efectiva, identidad, modelo, folds, oof, resumen, progreso,
-                       detalle_remuestreo=None, auditoria_escalado=None):
+                       detalle_remuestreo=None, auditoria_escalado=None, guardar_oof=True):
     opciones, X, y = contexto["opciones"], contexto["X"], contexto["y"]
     generar_artefactos(carpeta, folds, y, oof, opciones["umbral"])
     if efectiva.get("confusion_oof_doble"):
@@ -265,7 +265,8 @@ def _preparar_registro(carpeta, contexto, efectiva, identidad, modelo, folds, oo
     codigo_modelo = None
     if auditoria_escalado is not None:
         auditoria_escalado.to_csv(carpeta / "auditoria_escalado.csv", index=False)
-        _tabla_oof(contexto, oof).to_csv(carpeta / "probabilidades_oof.csv", index=False)
+        if guardar_oof:
+            _tabla_oof(contexto, oof).to_csv(carpeta / "probabilidades_oof.csv", index=False)
         codigo_modelo = [escalado_audit.__file__, smote_audit.__file__, remuestreo.__file__]
         if efectiva["balanceo"]["metodo"] == "smote":
             auditoria_escalado.to_csv(carpeta / "remuestreo.csv", index=False)
@@ -523,12 +524,15 @@ def _tags_fase_escalado(efectiva):
     tags = {"phase": "2", "stage": "scaling", "algorithm": "XGBoost", "scaling_method": "robust",
             "scaling_scope": "full", "reference_run_id": efectiva["fase_escalado"]["run_id"]}
     if _es_barrido_smote(efectiva):
-        tags.update(stage="smote_sampling_strategy", set="2")
+        etapa = efectiva["fase_escalado"]["stage"]
+        tags.update(stage=etapa, set="3" if etapa == "smote_k_neighbors" else "2")
+        if etapa == "smote_k_neighbors":
+            tags["sampling_strategy"] = str(efectiva["balanceo"]["params"]["sampling_strategy"])
     return tags
 
 
 def _es_barrido_smote(efectiva):
-    return efectiva.get("fase_escalado", {}).get("stage") == "smote_sampling_strategy"
+    return efectiva.get("fase_escalado", {}).get("stage") in {"smote_sampling_strategy", "smote_k_neighbors"}
 
 
 def verificar_disponibilidad_ids(cliente, experimento_id, configuraciones, catalogo, contexto):
@@ -566,11 +570,13 @@ def brier_validacion_por_fold(contexto, oof):
     return [float(np.mean((y[val] - oof[val]) ** 2)) for _, val in contexto["folds"]]
 
 
-def _filas_escalado(contexto, efectiva):
+def _filas_escalado(contexto, efectiva, incluir_refit=True):
     y = contexto["y"]
     params = efectiva["balanceo"]["params"]
-    for nombre, posiciones in [*( (str(i), train) for i, (train, _) in enumerate(contexto["folds"], 1)),
-                                ("refit", np.arange(len(y)))]:
+    particiones = [(str(i), train) for i, (train, _) in enumerate(contexto["folds"], 1)]
+    if incluir_refit:
+        particiones.append(("refit", np.arange(len(y))))
+    for nombre, posiciones in particiones:
         etiquetas = y.iloc[posiciones]
         fraudes = int(etiquetas.sum())
         legitimas = len(etiquetas) - fraudes
@@ -587,8 +593,8 @@ def _filas_escalado(contexto, efectiva):
         yield fila
 
 
-def _auditar_fase_escalado(escalados, registros, contexto, efectiva):
-    esperadas = list(_filas_escalado(contexto, efectiva))
+def _auditar_fase_escalado(escalados, registros, contexto, efectiva, incluir_refit=True):
+    esperadas = list(_filas_escalado(contexto, efectiva, incluir_refit))
     columnas = tuple(contexto["metadatos"]["predictoras"])
     smote = efectiva["balanceo"]["metodo"] == "smote"
     muestreos = registros if smote else [None] * len(esperadas)
