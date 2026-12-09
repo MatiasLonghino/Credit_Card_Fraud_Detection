@@ -1,0 +1,56 @@
+[
+  {
+    "Config": "XGBClassifier_none_30D",
+    "Familia": "XGBClassifier",
+    "Estrategia": "none",
+    "Modo_features": "30D",
+    "val_average_precision_mean": 0.8462536063319609,
+    "average_precision_gap": 0.15276476748377965,
+    "aporta_kmeans_fe": false
+  },
+  {
+    "Config": "RandomForestClassifier_none_30D",
+    "Familia": "RandomForestClassifier",
+    "Estrategia": "none",
+    "Modo_features": "30D",
+    "val_average_precision_mean": 0.8378040060203708,
+    "average_precision_gap": 0.14388004705632185,
+    "aporta_kmeans_fe": false
+  },
+  {
+    "Config": "BaggingClassifier_none_30D",
+    "Familia": "BaggingClassifier",
+    "Estrategia": "none",
+    "Modo_features": "30D",
+    "val_average_precision_mean": 0.8172856288209562,
+    "average_precision_gap": 0.14491905858231457,
+    "aporta_kmeans_fe": false
+  },
+  {
+    "Config": "KNeighborsClassifier_none_Top10",
+    "Familia": "KNeighborsClassifier",
+    "Estrategia": "none",
+    "Modo_features": "Top10",
+    "val_average_precision_mean": 0.8114819697922521,
+    "average_precision_gap": 0.12406202516881737,
+    "aporta_kmeans_fe": false
+  },
+  {
+    "Config": "LogisticRegression_none_L1_C0.1",
+    "Familia": "LogisticRegression",
+    "Estrategia": "none",
+    "Modo_features": "L1_C0.1",
+    "val_average_precision_mean": 0.755334456506821,
+    "average_precision_gap": 0.007863736242610941,
+    "aporta_kmeans_fe": false
+  },
+  {
+    "Config": "XGBClassifier_smote_0.50_30D",
+    "Familia": "XGBClassifier",
+    "Estrategia": "smote_0.50",
+    "Modo_features": "30D",
+    "val_average_precision_mean": 0.8249237261659055,
+    "average_precision_gap": 0.14441210180691288,
+    "aporta_kmeans_fe": false
+  }
+]
