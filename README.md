@@ -3,7 +3,7 @@
 ## Estructura del proyecto
 
 - `dataset/` almacena localmente los datos originales en `raw/` y los procesados en `processed/`.
-- `notebook/` contiene `01_EDA.ipynb`, `02_Classification.ipynb` y `03_XGBoost_Optimization.ipynb`.
+- `notebook/` contiene `01_EDA.ipynb`, `02_Classification.ipynb`, `03_XGBoost_Optimization.ipynb` y `04_Economic_Impact_Analysis.ipynb`.
 - `scripts/` reúne los módulos reutilizables de experimentación, análisis, visualización y registro en MLflow.
 
 Los notebooks localizan la raíz del proyecto y cargan sus funciones desde `scripts/`. Pueden iniciarse desde la raíz o desde `notebook/`. Los datos y el archivo `.env` conservan sus ubicaciones relativas a la raíz.
